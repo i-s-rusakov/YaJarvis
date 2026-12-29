@@ -1259,7 +1259,8 @@ fn main() -> io::Result<()> {
             .await
             .is_ok());
         assert!(host.publish_net_changed(json!({"iface": "wlan0", "ipv4": "192.168.2.72", "subnet": "192.168.2.0/24"})));
-        let log = dir.join("events.log");
+        // Процесс плагина запускается с current_dir = dir/data.
+        let log = dir.join("data").join("events.log");
         let mut body = String::new();
         for _ in 0..100 {
             body = std::fs::read_to_string(&log).unwrap_or_default();
