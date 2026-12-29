@@ -304,7 +304,16 @@ impl SourceEntry {
         })
     }
 
-    fn apply(&mut self, mut params: Value) -> Result<(), String> {
+    /// Применяет частичное обновление атомарно: при ошибке валидации запись в реестре
+    /// остаётся прежней (без частично изменённых полей и без нового `seq`).
+    fn apply(&mut self, params: Value) -> Result<(), String> {
+        let mut next = self.clone();
+        next.apply_in_place(params)?;
+        *self = next;
+        Ok(())
+    }
+
+    fn apply_in_place(&mut self, mut params: Value) -> Result<(), String> {
         if !params.is_object() {
             return Err("Нужны параметры источника".into());
         }
@@ -647,10 +656,19 @@ impl Host {
             }
             let was_active = Self::active_source_id(&st);
             let playing = entry.playing || entry.active();
+            // Повторный register того же id тем же владельцем не должен терять
+            // claim/preempted существующей записи (status.claimed и source.claimed совпадают).
+            let (claimed, preempted) = st
+                .sources
+                .get(&id)
+                .map(|existing| (st.claim.as_deref() == Some(id.as_str()), existing.preempted.clone()))
+                .unwrap_or((false, None));
             st.source_seq = st.source_seq.wrapping_add(1);
             let seq = st.source_seq;
             let mut entry = entry;
             entry.updated_seq = seq;
+            entry.claimed = claimed;
+            entry.preempted = preempted;
             st.sources.insert(id.clone(), entry);
             let mut preempted = Vec::new();
             if playing {
@@ -696,7 +714,6 @@ impl Host {
             self.stop_preempted_source(&old_owner, "stop").await;
             self.apply_source_event("preempted", old_snapshot);
         }
-        (self.hooks.source_sync)(&m.id, snapshot.clone(), false);
         self.apply_source_event("registered", snapshot.clone());
         Ok(json!({"ok": true, "id": id, "source": snapshot}))
     }
@@ -762,7 +779,6 @@ impl Host {
             self.stop_preempted_source(&old_owner, "stop").await;
             self.apply_source_event("preempted", old_snapshot);
         }
-        (self.hooks.source_sync)(&m.id, snapshot.clone(), false);
         self.apply_source_event("updated", snapshot.clone());
         Ok(json!({"ok": true, "id": id, "source": snapshot}))
     }
@@ -829,9 +845,6 @@ impl Host {
         };
         let Some(entry) = removed else { return Err(format!("источник «{id}» не зарегистрирован")) };
         let snapshot = entry.snapshot();
-        if entry.claimed || entry.active() {
-            (self.hooks.source_sync)(&m.id, snapshot.clone(), true);
-        }
         self.apply_source_event("released", snapshot.clone());
         Ok(json!({"released": true, "id": id, "source": snapshot}))
     }
@@ -947,7 +960,6 @@ impl Host {
         };
         for entry in removed {
             let snapshot = entry.snapshot();
-            (self.hooks.source_sync)(id, snapshot.clone(), true);
             self.apply_source_event("plugin_exit", snapshot);
         }
         (self.hooks.mdns_clear)(id);
@@ -981,7 +993,6 @@ mod tests {
     struct Mock {
         volume: Arc<Mutex<(i64, bool, bool)>>, // percent, muted, ducked
         status: Arc<Mutex<Value>>,
-        sync: Arc<Mutex<Vec<(String, Value, bool)>>>,
         mdns: Arc<Mutex<Vec<(String, String)>>>,
         net: Arc<Mutex<Value>>,
         volume_origins: Arc<Mutex<Vec<(String, String)>>>,
@@ -996,7 +1007,6 @@ mod tests {
                     "multiroom_active": false, "timers_ringing": false, "alarm": false,
                     "local_music": false
                 }))),
-                sync: Arc::new(Mutex::new(Vec::new())),
                 mdns: Arc::new(Mutex::new(Vec::new())),
                 net: Arc::new(Mutex::new(json!({
                     "iface": "wlan0", "ipv4": "192.168.2.72", "subnet": "192.168.2.0/24"
@@ -1012,7 +1022,6 @@ mod tests {
             let origins = self.volume_origins.clone();
             let origins_mute = self.volume_origins.clone();
             let status = self.status.clone();
-            let sync = self.sync.clone();
             let mdns = self.mdns.clone();
             let mdns_withdraw_log = self.mdns.clone();
             let mdns_clear = self.mdns.clone();
@@ -1034,9 +1043,6 @@ mod tests {
                     Ok(())
                 }),
                 system_status: Box::new(move || status.lock().unwrap().clone()),
-                source_sync: Box::new(move |owner, snapshot, released| {
-                    sync.lock().unwrap().push((owner.to_owned(), snapshot, released));
-                }),
                 mdns_advertise: Box::new(move |owner, req| {
                     mdns.lock().unwrap().push(("advertise".into(), format!("{owner}:{}:{}:{}", req.service, req.instance, req.port)));
                     Ok(json!({"ok": true, "service": req.service, "instance": req.instance, "port": req.port}))
@@ -1234,10 +1240,6 @@ mod tests {
         assert_eq!(rel["released"], true);
         assert_eq!(host.system_source_status()["claimed"], Value::Null);
         assert!(host.system_source_release(&a, json!({"id": "dlna-1"})).await.is_err());
-        let sync = mock.sync.lock().unwrap().clone();
-        assert!(sync.iter().any(|(owner, snap, released)| owner == "cast-b" && snap["title"] == "Song" && !released));
-        assert!(sync.iter().any(|(owner, snap, released)| owner == "cast-a" && snap["id"] == "dlna-1" && *released));
-
         // Остановка плагина чистит его источники и mDNS-записи.
         host.cleanup_plugin("cast-b");
         assert!(host.source_for_owner("cast-b").is_none());
@@ -1262,6 +1264,64 @@ mod tests {
         assert!(host.publish_net_changed(json!({"iface": "wlan0", "ipv4": "192.168.2.72", "subnet": "192.168.2.0/24"})));
         assert!(!host.publish_net_changed(json!({"iface": "wlan0", "ipv4": "192.168.2.72", "subnet": "192.168.2.0/24"})));
         assert!(host.publish_net_changed(json!({"iface": "wlan0", "ipv4": "10.0.0.5", "subnet": "10.0.0.0/24"})));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn source_update_is_atomic_on_partial_invalid_payload() {
+        let mock = Mock::new();
+        let (host, dir) = host(&mock);
+        let a = manifest("cast-a", 2, &[PERM_SOURCE]);
+        host.system_source_register(
+            &a,
+            json!({"id": "src-1", "kind": "dlna", "title": "Old", "artist": "A", "playing": true, "capabilities": ["pause"], "volume": 30}),
+        )
+        .await
+        .unwrap();
+        let before = host.system_source_status();
+        // Ошибка в volume/state не должна оставлять частично применённые title/album.
+        assert!(host.system_source_update(&a, json!({"id": "src-1", "title": "New", "album": "X", "volume": 999})).await.is_err());
+        assert_eq!(host.system_source_status()["sources"], before["sources"]);
+        assert!(host.system_source_update(&a, json!({"id": "src-1", "title": "New", "state": "flying"})).await.is_err());
+        assert_eq!(host.system_source_status()["sources"], before["sources"]);
+        assert!(host.system_source_update(&a, json!({"id": "src-1", "title": "New", "capabilities": ["teleport"]})).await.is_err());
+        assert_eq!(host.system_source_status()["sources"], before["sources"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn reregister_preserves_claim_and_preempted_state() {
+        let mock = Mock::new();
+        let (host, dir) = host(&mock);
+        let a = manifest("cast-a", 2, &[PERM_SOURCE]);
+        let b = manifest("cast-b", 2, &[PERM_SOURCE]);
+        host.system_source_register(&a, json!({"id": "src-1", "kind": "dlna", "playing": true})).await.unwrap();
+        host.system_source_claim(&a, json!({"id": "src-1"})).await.unwrap();
+        let status = host.system_source_status();
+        assert_eq!(status["claimed"], "src-1");
+        assert_eq!(status["sources"][0]["claimed"], true);
+
+        // Повторный register тем же владельцем сохраняет claim (status.claimed == source.claimed).
+        host.system_source_register(&a, json!({"id": "src-1", "kind": "dlna", "title": "Again", "playing": true})).await.unwrap();
+        let status = host.system_source_status();
+        assert_eq!(status["claimed"], "src-1");
+        let src = status["sources"].as_array().unwrap().iter().find(|s| s["id"] == "src-1").unwrap().clone();
+        assert_eq!(src["claimed"], true);
+        assert_eq!(src["title"], "Again");
+
+        // Вытеснение другим владельцем + повторный register сохраняют preempted.
+        host.system_source_register(&b, json!({"id": "b-1", "kind": "airplay", "playing": true})).await.unwrap();
+        let status = host.system_source_status();
+        let src = status["sources"].as_array().unwrap().iter().find(|s| s["id"] == "src-1").unwrap().clone();
+        assert_eq!(src["claimed"], false);
+        assert_eq!(src["preempted"], "switch");
+        assert_eq!(status["claimed"], Value::Null);
+        host.system_source_register(&a, json!({"id": "src-1", "kind": "dlna", "title": "Third", "playing": false, "state": "idle"})).await.unwrap();
+        let status = host.system_source_status();
+        let src = status["sources"].as_array().unwrap().iter().find(|s| s["id"] == "src-1").unwrap().clone();
+        assert_eq!(src["claimed"], false);
+        assert_eq!(src["preempted"], "switch");
+        assert_eq!(src["title"], "Third");
         let _ = std::fs::remove_dir_all(dir);
     }
 

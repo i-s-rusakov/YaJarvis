@@ -554,7 +554,6 @@ async fn run(f: Flags, store: settings::Store) {
         let st = store.clone();
         let svc = svc.clone();
         let music_system = music.clone();
-        let music_source = music.clone();
         let mdns_clear = mdns.clone();
         let mdns_advertise = mdns.clone();
         let mdns_withdraw = mdns.clone();
@@ -783,9 +782,6 @@ async fn run(f: Flags, store: settings::Store) {
                     })
                 })
             },
-            source_sync: Box::new(move |owner, snapshot, released| {
-                music_source.external_source_update(owner, &snapshot, released);
-            }),
             mdns_advertise: Box::new(move |owner, req| mdns_advertise.advertise(owner, req)),
             mdns_withdraw: Box::new(move |owner, service, instance| mdns_withdraw.withdraw(owner, service, instance)),
             mdns_clear: Box::new(move |owner| {

@@ -943,8 +943,6 @@ pub struct Hooks {
     pub volume_mute: Box<dyn Fn(bool, &str) -> Result<(), String> + Send + Sync>,
     /// Флаги занятости для `system.source.status`: in_call/dialog/house_call/multiroom_active/timers_ringing/alarm.
     pub system_status: Box<dyn Fn() -> Value + Send + Sync>,
-    /// Синхронизация внешнего источника с музыкальным ядром: (owner, snapshot, released).
-    pub source_sync: Box<dyn Fn(&str, Value, bool) + Send + Sync>,
     /// Опубликовать mDNS-сервис плагина в общем responder'е ядра.
     pub mdns_advertise: Box<dyn Fn(&str, crate::mdns::AdvertiseRequest) -> Result<Value, String> + Send + Sync>,
     /// Снять mDNS-сервис плагина (service, instance).
@@ -982,7 +980,6 @@ impl Default for Hooks {
             volume_set: Box::new(|_, _| Err("Громкость колонки недоступна".into())),
             volume_mute: Box::new(|_, _| Err("Громкость колонки недоступна".into())),
             system_status: Box::new(|| json!({"in_call": false, "dialog": false, "house_call": false, "multiroom_active": false, "timers_ringing": false, "alarm": false})),
-            source_sync: Box::new(|_, _, _| {}),
             mdns_advertise: Box::new(|_, _| Err("mDNS недоступен".into())),
             mdns_withdraw: Box::new(|_, _, _| Err("mDNS недоступен".into())),
             mdns_clear: Box::new(|_| {}),

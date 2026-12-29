@@ -1277,4 +1277,167 @@ fn main() -> io::Result<()> {
         assert!(std::fs::read_to_string(&log).unwrap().lines().count() >= 3);
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[tokio::test]
+    async fn casting_source_pause_resume_keeps_plugin_music_state_and_track_id() {
+        let dir = std::env::temp_dir().join(format!("jarvis-cast-pause-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("cast_fixture.rs");
+        let exe = dir.join(format!("cast_fixture{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&source, r##"
+use std::io::{self, Read, Write};
+fn read(input: &mut impl Read) -> io::Result<String> {
+    let mut len = [0; 4];
+    input.read_exact(&mut len)?;
+    let mut body = vec![0; u32::from_le_bytes(len) as usize];
+    input.read_exact(&mut body)?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+fn write(out: &mut impl Write, s: &str) -> io::Result<()> {
+    out.write_all(&(s.len() as u32).to_le_bytes())?;
+    out.write_all(s.as_bytes())?;
+    out.flush()
+}
+fn id_of(s: &str) -> String {
+    let i = s.find("\"id\":").unwrap() + 5;
+    s[i..].chars().take_while(|c| c.is_ascii_digit()).collect()
+}
+fn main() -> io::Result<()> {
+    let mut input = io::stdin().lock();
+    let mut out = io::stdout().lock();
+    loop {
+        let Ok(req) = read(&mut input) else { return Ok(()) };
+        let id = id_of(&req);
+        if req.contains("\"method\":\"init\"") {
+            write(&mut out, &format!(r#"{{"id":{id},"result":{{"api":2,"tools":[]}}}}"#))?;
+        } else if req.contains("\"method\":\"shutdown\"") {
+            let _ = write(&mut out, &format!(r#"{{"id":{id},"result":null}}"#));
+            return Ok(());
+        } else if req.contains("\"method\":\"music\"") {
+            let state = if req.contains("\"op\":\"pause\"") {
+                r#"{"active":true,"playing":false,"paused":true,"cur":{"ID":"cast:track-42","Title":"Song"},"pos":12.0,"dur":100.0,"status":"Cast"}"#
+            } else {
+                r#"{"active":true,"playing":true,"paused":false,"cur":{"ID":"cast:track-42","Title":"Song"},"pos":12.0,"dur":100.0,"status":"Cast"}"#
+            };
+            write(&mut out, &format!("{{\"id\":{id},\"result\":{{\"state\":{state}}}}}"))?;
+        } else {
+            write(&mut out, &format!(r#"{{"id":{id},"result":null}}"#))?;
+        }
+    }
+}
+"##).unwrap();
+        assert!(
+            std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+                .arg(&source)
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let host = super::super::Host::new(dir.clone(), super::super::Hooks::default());
+        let manifest = Manifest {
+            id: "cast".into(),
+            name: "Cast".into(),
+            version: "1.0.0".into(),
+            kind: "rust".into(),
+            api: 2,
+            provides: vec!["music".into()],
+            permissions: vec!["music.pcm".into(), "system.source".into()],
+            main: exe.file_name().unwrap().to_string_lossy().into(),
+            ..Default::default()
+        };
+        let process = Process::start(&manifest, &dir, Arc::downgrade(&host), Value::Null, Map::new())
+            .await
+            .unwrap();
+        host.inner.lock().unwrap().plugins.insert(
+            "cast".into(),
+            super::super::Plugin {
+                manifest: manifest.clone(),
+                dir: dir.clone(),
+                rt: Some(super::super::Runtime::Process(process)),
+                err: String::new(),
+            },
+        );
+        let music = crate::music::Music::default();
+        music.event_from(
+            "cast",
+            "music.state",
+            json!({
+                "active": true, "playing": true, "paused": false,
+                "cur": {"ID": "cast:track-42", "Title": "Song", "Artist": "A", "Album": "B", "Art": "http://cover"},
+                "cover": "http://cover",
+                "pos": 12.0, "dur": 100.0,
+                "display": {"text": "42"},
+                "status": "Cast: Song"
+            }),
+        );
+        assert_eq!(music.active_provider_id().as_deref(), Some("cast"));
+        let reg = host
+            .plugin_rpc(
+                &manifest,
+                "system.source.register",
+                json!({"id": "cast-1", "kind": "dlna", "title": "Registry Title", "playing": true, "capabilities": ["pause", "resume"], "position": 12, "duration": 100}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reg["ok"], true);
+        // Реестр источника не синтезирует и не перезаписывает music.state плагина.
+        let st = music.state();
+        assert_eq!(st.cur["ID"], "cast:track-42");
+        assert_eq!(st.cur["Title"], "Song");
+        assert_eq!(st.cover.as_deref(), Some("http://cover"));
+        assert_eq!(st.display.as_ref().and_then(|d| d.text.as_deref()), Some("42"));
+
+        host.plugin_rpc(&manifest, "system.source.update", json!({"id": "cast-1", "title": "Registry Changed", "position": 13}))
+            .await
+            .unwrap();
+        let st = music.state();
+        assert_eq!(st.cur["ID"], "cast:track-42");
+        assert_eq!(st.cur["Title"], "Song");
+        assert_eq!(st.cover.as_deref(), Some("http://cover"));
+
+        let token = music.pause_for_reason(&host, "voice").await.expect("voice pause token");
+        assert_eq!(token.provider, "cast");
+        assert_eq!(token.track_id, "cast:track-42");
+        let status = host.plugin_rpc(&manifest, "system.source.status", Value::Null).await.unwrap();
+        let src = status["sources"].as_array().unwrap().iter().find(|s| s["id"] == "cast-1").unwrap().clone();
+        assert_eq!(src["preempted"], "voice");
+
+        // Обновление источника на паузе и пуш плагина не должны инвалидировать токен.
+        host.plugin_rpc(&manifest, "system.source.update", json!({"id": "cast-1", "playing": false, "paused": true, "state": "paused"}))
+            .await
+            .unwrap();
+        assert_eq!(music.state().cur["ID"], "cast:track-42");
+        music.event_from(
+            "cast",
+            "music.state",
+            json!({
+                "active": true, "playing": false, "paused": true,
+                "cur": {"ID": "cast:track-42", "Title": "Song"},
+                "pos": 12.0, "dur": 100.0, "status": "Cast"
+            }),
+        );
+        assert!(music.resume_if_voice_paused(&host, &token).await);
+        let st = music.state();
+        assert!(st.playing);
+        assert_eq!(st.cur["ID"], "cast:track-42");
+        let status = host.plugin_rpc(&manifest, "system.source.status", Value::Null).await.unwrap();
+        let src = status["sources"].as_array().unwrap().iter().find(|s| s["id"] == "cast-1").unwrap().clone();
+        assert_eq!(src["preempted"], Value::Null);
+
+        // Тот же автомат для звонка (call): пауза с тем же track ID и автовозобновление.
+        let call_token = music.pause_for_reason(&host, "call").await.expect("call pause token");
+        assert_eq!(call_token.track_id, "cast:track-42");
+        let status = host.plugin_rpc(&manifest, "system.source.status", Value::Null).await.unwrap();
+        let src = status["sources"].as_array().unwrap().iter().find(|s| s["id"] == "cast-1").unwrap().clone();
+        assert_eq!(src["preempted"], "call");
+        assert!(music.resume_if_voice_paused(&host, &call_token).await);
+        let status = host.plugin_rpc(&manifest, "system.source.status", Value::Null).await.unwrap();
+        let src = status["sources"].as_array().unwrap().iter().find(|s| s["id"] == "cast-1").unwrap().clone();
+        assert_eq!(src["preempted"], Value::Null);
+
+        host.stop("cast").await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

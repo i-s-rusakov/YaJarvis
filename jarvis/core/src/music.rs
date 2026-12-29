@@ -884,47 +884,6 @@ impl Music {
         resumed
     }
 
-    /// Внешний источник из реестра `system.source` (DLNA/AirPlay/YTM): держим музыкальное
-    /// ядро в согласии с его метаданными и активным провайдером, не ломая `music.state` плагина.
-    pub fn external_source_update(&self, provider_id: &str, source: &Value, released: bool) {
-        if released {
-            self.event_from(provider_id, "music.state", json!({
-                "active": false, "playing": false, "paused": false
-            }));
-            return;
-        }
-        let playing = source["playing"].as_bool().unwrap_or(false);
-        let paused = source["paused"].as_bool().unwrap_or(false) && !playing;
-        let active = source["active"].as_bool().unwrap_or(false) || playing || paused;
-        if !active && self.active_provider_id().as_deref() != Some(provider_id) {
-            return;
-        }
-        let sid = source["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(provider_id);
-        let title = source["title"].as_str().unwrap_or("");
-        let artist = source["artist"].as_str().unwrap_or("");
-        let album = source["album"].as_str().unwrap_or("");
-        let name = source["name"].as_str().unwrap_or(provider_id);
-        let mut cur = json!({
-            "ID": format!("source:{sid}"),
-            "Title": title,
-            "Artist": artist,
-            "Album": album,
-        });
-        if let (Some(kind), Some(_)) = (source["kind"].as_str(), cur.as_object_mut()) {
-            cur["Source"] = json!(kind);
-        }
-        let data = json!({
-            "active": active,
-            "playing": playing,
-            "paused": paused,
-            "cur": cur,
-            "pos": source["position"].as_f64().unwrap_or(0.0),
-            "dur": source["duration"].as_f64().filter(|d| *d > 0.0),
-            "status": name,
-        });
-        self.event_from(provider_id, "music.state", data);
-    }
-
     pub(crate) fn playing_cover(&self) -> Option<PlayingCover> {
         let state = self.state();
         if state.playing {
