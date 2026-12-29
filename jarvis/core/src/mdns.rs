@@ -169,6 +169,9 @@ impl AdvertiseRequest {
                     if text.len() > 255 || text.bytes().any(|b| b == 0) {
                         return Err("txt: значение до 255 байт без NUL".into());
                     }
+                    if key.len() + 1 + text.len() > 255 {
+                        return Err("txt: строка key=value до 255 байт".into());
+                    }
                     total += key.len() + text.len() + 2;
                     txt.insert(key.clone(), text);
                 }
@@ -191,6 +194,7 @@ fn push_rr_txt_entries(buf: &mut Vec<u8>, owner: &str, rclass: u16, ttl: u32, en
     let start = buf.len();
     for entry in entries {
         let b = entry.as_bytes();
+        debug_assert!(b.len() <= 255, "TXT character-string exceeds 255 bytes");
         let len = b.len().min(255);
         buf.push(len as u8);
         buf.extend_from_slice(&b[..len]);
@@ -200,6 +204,28 @@ fn push_rr_txt_entries(buf: &mut Vec<u8>, owner: &str, rclass: u16, ttl: u32, en
     }
     let rdlen = (buf.len() - start) as u16;
     buf[rdlen_pos..rdlen_pos + 2].copy_from_slice(&rdlen.to_be_bytes());
+}
+
+/// Максимальный UDP-payload без фрагментации для Ethernet MTU 1500 (20 IP + 8 UDP).
+const MAX_MDNS_PACKET: usize = 1472;
+
+/// Добавить RR, только если DNS-пакет остаётся в пределах `limit`; иначе откатить
+/// байты, выставить `truncated` (в заголовок попадёт TC) и не увеличивать счётчик.
+fn write_rr_limited(
+    buf: &mut Vec<u8>,
+    limit: usize,
+    count: &mut u16,
+    truncated: &mut bool,
+    write: impl FnOnce(&mut Vec<u8>),
+) {
+    let start = buf.len();
+    write(buf);
+    if buf.len() > limit {
+        buf.truncate(start);
+        *truncated = true;
+    } else {
+        *count = count.saturating_add(1);
+    }
 }
 
 pub fn build_service_announcement(
@@ -214,16 +240,29 @@ pub fn build_service_announcement(
     buf.extend_from_slice(&0u16.to_be_bytes());
     buf.extend_from_slice(&0x8400u16.to_be_bytes());
     buf.extend_from_slice(&0u16.to_be_bytes()); // QDCOUNT
-    buf.extend_from_slice(&4u16.to_be_bytes()); // A, PTR, SRV, TXT
+    buf.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT (patch after build)
     buf.extend_from_slice(&[0; 4]);
-    push_rr_a(&mut buf, host_fqdn, CLASS_CACHE_FLUSH, ttl, ip);
-    push_rr_ptr(&mut buf, &svc_fqdn, CLASS_IN, ttl, &inst_fqdn);
-    push_rr_srv(&mut buf, &inst_fqdn, CLASS_CACHE_FLUSH, ttl, service.port, host_fqdn);
+    let mut ancount = 0u16;
+    let mut truncated = false;
+    write_rr_limited(&mut buf, MAX_MDNS_PACKET, &mut ancount, &mut truncated, |b| {
+        push_rr_a(b, host_fqdn, CLASS_CACHE_FLUSH, ttl, ip);
+    });
+    write_rr_limited(&mut buf, MAX_MDNS_PACKET, &mut ancount, &mut truncated, |b| {
+        push_rr_ptr(b, &svc_fqdn, CLASS_IN, ttl, &inst_fqdn);
+    });
+    write_rr_limited(&mut buf, MAX_MDNS_PACKET, &mut ancount, &mut truncated, |b| {
+        push_rr_srv(b, &inst_fqdn, CLASS_CACHE_FLUSH, ttl, service.port, host_fqdn);
+    });
     let mut entries: Vec<String> = service.txt.iter().map(|(k, v)| format!("{k}={v}")).collect();
     if entries.is_empty() {
         entries.push(String::new());
     }
-    push_rr_txt_entries(&mut buf, &inst_fqdn, CLASS_CACHE_FLUSH, ttl, &entries);
+    write_rr_limited(&mut buf, MAX_MDNS_PACKET, &mut ancount, &mut truncated, |b| {
+        push_rr_txt_entries(b, &inst_fqdn, CLASS_CACHE_FLUSH, ttl, &entries);
+    });
+    let flags = 0x8400u16 | if truncated { 0x0200 } else { 0 };
+    buf[2..4].copy_from_slice(&flags.to_be_bytes());
+    buf[6..8].copy_from_slice(&ancount.to_be_bytes());
     buf
 }
 
@@ -401,28 +440,24 @@ impl MdnsResponder {
         let mut bind_failed = false;
         let mut last_services: Vec<AdvertisedService> = Vec::new();
         let mut last_net: Option<Value> = None;
+        let mut net_info = null_net_info();
 
         loop {
             let ap = self.ap_active.load(Ordering::Acquire);
             let want_base = self.configured_base();
             if ap {
-                (lan_ip, lan_checked) = (None, None);
+                (lan_ip, lan_checked, net_info) = (None, None, null_net_info());
             } else if lan_checked.is_none_or(|at| at.elapsed() >= if lan_ip.is_some() { Duration::from_secs(15) } else { Duration::from_secs(2) }) {
-                lan_ip = tokio::task::spawn_blocking(current_lan_ipv4).await.ok().flatten();
+                (lan_ip, net_info) = tokio::task::spawn_blocking(current_lan_network)
+                    .await
+                    .unwrap_or_else(|_| (None, null_net_info()));
                 lan_checked = Some(Instant::now());
             }
             let port = self.panel_port();
-            let net_info = if ap {
-                json!({"iface": "wlan0", "ipv4": Value::Null, "subnet": Value::Null})
-            } else if let Some(ip) = lan_ip {
-                network_info_for_ip(ip)
-            } else {
-                json!({"iface": "wlan0", "ipv4": Value::Null, "subnet": Value::Null})
-            };
             if last_net.as_ref() != Some(&net_info) {
                 last_net = Some(net_info.clone());
                 if let Some(cb) = self.network_listener.read().unwrap().as_ref() {
-                    cb(net_info);
+                    cb(net_info.clone());
                 }
             }
 
@@ -824,6 +859,14 @@ pub fn normalize_net_info(v: &Value) -> Value {
     })
 }
 
+fn null_net_info() -> Value {
+    json!({"iface": "wlan0", "ipv4": Value::Null, "subnet": Value::Null})
+}
+
+fn net_info_for_ip_from_output(output: &str, ip: Ipv4Addr) -> Option<Value> {
+    parse_net_info(output, "wlan0").filter(|info| info["ipv4"].as_str() == Some(ip.to_string().as_str()))
+}
+
 fn network_info_for_ip(ip: Ipv4Addr) -> Value {
     #[cfg(target_os = "linux")]
     {
@@ -832,8 +875,7 @@ fn network_info_for_ip(ip: Ipv4Addr) -> Value {
             .args(["-4", "-o", "addr", "show", "dev", "wlan0"])
             .output()
             && out.status.success()
-            && let Some(info) = parse_net_info(&String::from_utf8_lossy(&out.stdout), "wlan0")
-            && info["ipv4"].as_str() == Some(&ip.to_string())
+            && let Some(info) = net_info_for_ip_from_output(&String::from_utf8_lossy(&out.stdout), ip)
         {
             return info;
         }
@@ -841,25 +883,31 @@ fn network_info_for_ip(ip: Ipv4Addr) -> Value {
     json!({"iface": "wlan0", "ipv4": ip.to_string(), "subnet": Value::Null})
 }
 
-/// Текущее состояние сети для `net.status` (без секретов: SSID не возвращается).
-pub fn current_network_status() -> Value {
+/// Один blocking-проход (вызывать из `spawn_blocking`): IP и подсеть wlan0.
+fn current_lan_network() -> (Option<Ipv4Addr>, Value) {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(out) = std::process::Command::new("ip")
+        let bin = if std::path::Path::new("/sbin/ip").exists() { "/sbin/ip" } else { "ip" };
+        if let Ok(out) = std::process::Command::new(bin)
             .args(["-4", "-o", "addr", "show", "dev", "wlan0"])
             .output()
             && out.status.success()
             && let Some(info) = parse_net_info(&String::from_utf8_lossy(&out.stdout), "wlan0")
+            && let Some(ip) = info["ipv4"].as_str().and_then(|s| s.parse::<Ipv4Addr>().ok())
         {
-            return info;
-        }
-        if let Some(s) = crate::wifi::has_ipv4_on_wlan0()
-            && let Ok(ip) = s.parse::<Ipv4Addr>()
-        {
-            return network_info_for_ip(ip);
+            return (Some(ip), info);
         }
     }
-    normalize_net_info(&json!({}))
+    match current_lan_ipv4() {
+        Some(ip) => (Some(ip), network_info_for_ip(ip)),
+        None => (None, null_net_info()),
+    }
+}
+
+/// Текущее состояние сети для `net.status` (без секретов: SSID не возвращается).
+pub fn current_network_status() -> Value {
+    let (ip, info) = current_lan_network();
+    if ip.is_some() { info } else { normalize_net_info(&json!({})) }
 }
 
 fn bind_mdns_socket(iface_ip: Ipv4Addr) -> io::Result<UdpSocket> {
@@ -1572,72 +1620,101 @@ pub fn build_response_with_services(
             a_hosts.push(m.host_fqdn.clone());
         }
     }
-    let svc_records: usize = svc_matches
-        .iter()
-        .map(|m| usize::from(m.ptr) + usize::from(m.srv) + usize::from(m.txt))
-        .sum();
-    let ancount = u16::from(add_a)
-        + u16::from(add_enum_ptr) * (1 + enum_extra.len() as u16)
-        + u16::from(add_http_ptr)
-        + u16::from(add_srv)
-        + u16::from(add_txt)
-        + svc_records as u16;
-    let arcount = u16::from(extra_srv) + u16::from(extra_txt) + a_hosts.len() as u16;
-    let mut buf = Vec::with_capacity(512);
     let hdr_id = if legacy_unicast { query_id } else { 0 };
-    let qdcount = if legacy_unicast { matched_questions.len() as u16 } else { 0 };
+    let mut buf = Vec::with_capacity(512);
     buf.extend_from_slice(&hdr_id.to_be_bytes());
     buf.extend_from_slice(&0x8400u16.to_be_bytes());
-    buf.extend_from_slice(&qdcount.to_be_bytes());
-    buf.extend_from_slice(&ancount.to_be_bytes());
-    buf.extend_from_slice(&0u16.to_be_bytes());
-    buf.extend_from_slice(&arcount.to_be_bytes());
+    buf.extend_from_slice(&0u16.to_be_bytes()); // QDCOUNT
+    buf.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
+    buf.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+    buf.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+    let mut qdcount = 0u16;
+    let mut ancount = 0u16;
+    let mut arcount = 0u16;
+    let mut truncated = false;
     if legacy_unicast {
         for q in matched_questions {
-            encode_name(&mut buf, &q.qname);
-            buf.extend_from_slice(&q.qtype.to_be_bytes());
-            buf.extend_from_slice(&q.qclass.to_be_bytes());
+            let mut question = Vec::with_capacity(66);
+            encode_name(&mut question, &q.qname);
+            question.extend_from_slice(&q.qtype.to_be_bytes());
+            question.extend_from_slice(&q.qclass.to_be_bytes());
+            if buf.len() + question.len() > MAX_MDNS_PACKET {
+                truncated = true;
+                break;
+            }
+            buf.extend_from_slice(&question);
+            qdcount = qdcount.saturating_add(1);
         }
     }
     if add_a {
-        push_rr_a(&mut buf, &host_l, flush_class, ttl, ip);
+        write_rr_limited(&mut buf, MAX_MDNS_PACKET, &mut ancount, &mut truncated, |b| {
+            push_rr_a(b, &host_l, flush_class, ttl, ip);
+        });
     }
     if add_enum_ptr {
-        push_rr_ptr(&mut buf, SERVICE_ENUM, CLASS_IN, ttl, SERVICE_HTTP);
+        write_rr_limited(&mut buf, MAX_MDNS_PACKET, &mut ancount, &mut truncated, |b| {
+            push_rr_ptr(b, SERVICE_ENUM, CLASS_IN, ttl, SERVICE_HTTP);
+        });
         for svc in &enum_extra {
-            push_rr_ptr(&mut buf, SERVICE_ENUM, CLASS_IN, ttl, svc);
+            write_rr_limited(&mut buf, MAX_MDNS_PACKET, &mut ancount, &mut truncated, |b| {
+                push_rr_ptr(b, SERVICE_ENUM, CLASS_IN, ttl, svc);
+            });
         }
     }
     if add_http_ptr {
-        push_rr_ptr(&mut buf, SERVICE_HTTP, CLASS_IN, ttl, inst_fqdn);
+        write_rr_limited(&mut buf, MAX_MDNS_PACKET, &mut ancount, &mut truncated, |b| {
+            push_rr_ptr(b, SERVICE_HTTP, CLASS_IN, ttl, inst_fqdn);
+        });
     }
     if add_srv {
-        push_rr_srv(&mut buf, inst_fqdn, flush_class, ttl, port, &host_l);
+        write_rr_limited(&mut buf, MAX_MDNS_PACKET, &mut ancount, &mut truncated, |b| {
+            push_rr_srv(b, inst_fqdn, flush_class, ttl, port, &host_l);
+        });
     }
     if add_txt {
-        push_rr_txt(&mut buf, inst_fqdn, flush_class, ttl, model_id, version);
+        write_rr_limited(&mut buf, MAX_MDNS_PACKET, &mut ancount, &mut truncated, |b| {
+            push_rr_txt(b, inst_fqdn, flush_class, ttl, model_id, version);
+        });
     }
     for m in &svc_matches {
         if m.ptr {
-            push_rr_ptr(&mut buf, &m.svc_fqdn, CLASS_IN, ttl, &m.inst_fqdn);
+            write_rr_limited(&mut buf, MAX_MDNS_PACKET, &mut ancount, &mut truncated, |b| {
+                push_rr_ptr(b, &m.svc_fqdn, CLASS_IN, ttl, &m.inst_fqdn);
+            });
         }
         if m.srv {
-            push_rr_srv(&mut buf, &m.inst_fqdn, flush_class, ttl, m.svc.req.port, &m.host_fqdn);
+            write_rr_limited(&mut buf, MAX_MDNS_PACKET, &mut ancount, &mut truncated, |b| {
+                push_rr_srv(b, &m.inst_fqdn, flush_class, ttl, m.svc.req.port, &m.host_fqdn);
+            });
         }
         if m.txt {
             let entries: Vec<String> = m.svc.req.txt.iter().map(|(k, v)| format!("{k}={v}")).collect();
-            push_rr_txt_entries(&mut buf, &m.inst_fqdn, flush_class, ttl, &entries);
+            write_rr_limited(&mut buf, MAX_MDNS_PACKET, &mut ancount, &mut truncated, |b| {
+                push_rr_txt_entries(b, &m.inst_fqdn, flush_class, ttl, &entries);
+            });
         }
     }
     if extra_srv {
-        push_rr_srv(&mut buf, inst_fqdn, flush_class, ttl, port, &host_l);
+        write_rr_limited(&mut buf, MAX_MDNS_PACKET, &mut arcount, &mut truncated, |b| {
+            push_rr_srv(b, inst_fqdn, flush_class, ttl, port, &host_l);
+        });
     }
     if extra_txt {
-        push_rr_txt(&mut buf, inst_fqdn, flush_class, ttl, model_id, version);
+        write_rr_limited(&mut buf, MAX_MDNS_PACKET, &mut arcount, &mut truncated, |b| {
+            push_rr_txt(b, inst_fqdn, flush_class, ttl, model_id, version);
+        });
     }
     for host in a_hosts {
-        push_rr_a(&mut buf, &host, flush_class, ttl, ip);
+        write_rr_limited(&mut buf, MAX_MDNS_PACKET, &mut arcount, &mut truncated, |b| {
+            push_rr_a(b, &host, flush_class, ttl, ip);
+        });
     }
+    let flags = 0x8400u16 | if truncated { 0x0200 } else { 0 };
+    buf[2..4].copy_from_slice(&flags.to_be_bytes());
+    buf[4..6].copy_from_slice(&qdcount.to_be_bytes());
+    buf[6..8].copy_from_slice(&ancount.to_be_bytes());
+    buf[8..10].copy_from_slice(&0u16.to_be_bytes());
+    buf[10..12].copy_from_slice(&arcount.to_be_bytes());
     Some(BuiltResponse { packet: buf, want_unicast, has_host, has_service })
 }
 
@@ -1978,5 +2055,130 @@ mod tests {
         let norm = normalize_net_info(&json!({"iface": "wlan0", "ipv4": "10.0.0.5", "subnet": "10.0.0.0/24"}));
         assert_eq!(norm["ipv4"], "10.0.0.5");
         assert_eq!(norm["subnet"], "10.0.0.0/24");
+    }
+
+    #[test]
+    fn net_info_for_ip_from_output_requires_matching_ipv4() {
+        let out = "3: wlan0    inet 192.168.2.72/24 brd 192.168.2.255 scope global wlan0\n";
+        let ip = Ipv4Addr::new(192, 168, 2, 72);
+        let info = net_info_for_ip_from_output(out, ip).unwrap();
+        assert_eq!(info["subnet"], "192.168.2.0/24");
+        assert!(net_info_for_ip_from_output(out, Ipv4Addr::new(192, 168, 2, 73)).is_none());
+    }
+
+    #[test]
+    fn advertise_request_rejects_txt_entry_over_255_bytes() {
+        let max_key = "k".repeat(64);
+        let mut txt = serde_json::Map::new();
+        txt.insert(max_key.clone(), Value::String("v".repeat(190))); // 64 + 1 + 190 = 255
+        let req = AdvertiseRequest::parse(&json!({
+            "service": "_airplay._tcp", "instance": "Y", "port": 7000, "txt": Value::Object(txt)
+        }))
+        .unwrap();
+        assert_eq!(req.txt[&max_key].len(), 190);
+
+        let mut too_long = serde_json::Map::new();
+        too_long.insert(max_key, Value::String("v".repeat(191))); // 256
+        assert!(AdvertiseRequest::parse(&json!({
+            "service": "_airplay._tcp", "instance": "Y", "port": 7000, "txt": Value::Object(too_long)
+        }))
+        .is_err());
+
+        let mut exact = serde_json::Map::new();
+        exact.insert("k".into(), Value::String("x".repeat(253))); // 1 + 1 + 253 = 255
+        assert!(AdvertiseRequest::parse(&json!({
+            "service": "_airplay._tcp", "instance": "Y", "port": 7000, "txt": Value::Object(exact)
+        }))
+        .is_ok());
+        let mut over = serde_json::Map::new();
+        over.insert("k".into(), Value::String("x".repeat(254))); // 256
+        assert!(AdvertiseRequest::parse(&json!({
+            "service": "_airplay._tcp", "instance": "Y", "port": 7000, "txt": Value::Object(over)
+        }))
+        .is_err());
+    }
+
+    fn big_service(i: usize) -> AdvertisedService {
+        let mut txt = serde_json::Map::new();
+        for k in 0..5 {
+            txt.insert(format!("k{k}"), Value::String("v".repeat(200)));
+        }
+        let req = AdvertiseRequest::parse(&json!({
+            "service": format!("_svc{i}._tcp"),
+            "instance": format!("Inst {i}"),
+            "port": 7000 + i as u16,
+            "txt": Value::Object(txt),
+        }))
+        .unwrap();
+        AdvertisedService { owner: "cast".into(), req }
+    }
+
+    #[test]
+    fn response_size_capped_with_tc_for_many_services() {
+        let ip = Ipv4Addr::new(192, 168, 2, 72);
+        let services: Vec<AdvertisedService> = (0..16).map(big_service).collect();
+        let names: Vec<String> = (0..16).map(|i| format!("_svc{i}._tcp.local")).collect();
+        let items: Vec<(&str, u16, u16)> = names.iter().map(|n| (n.as_str(), TYPE_PTR, CLASS_IN)).collect();
+        let q = build_query(0, &items);
+        let (_, _, qs) = parse_questions(&q).unwrap();
+        let resp = build_response_with_services(
+            0,
+            false,
+            &qs,
+            "yajarvis.local",
+            "yajarvis._http._tcp.local",
+            ip,
+            8080,
+            "lite",
+            "0.11.8",
+            &services,
+            "yajarvis",
+        )
+        .unwrap();
+        assert!(resp.packet.len() <= MAX_MDNS_PACKET, "packet {}", resp.packet.len());
+        let flags = u16::from_be_bytes([resp.packet[2], resp.packet[3]]);
+        assert_ne!(flags & 0x0200, 0, "TC bit must be set for a partial response");
+        assert!(u16::from_be_bytes([resp.packet[6], resp.packet[7]]) > 0);
+        assert!(resp.packet.windows(4).any(|w| w == b"_svc"));
+        assert!(resp.packet.windows(9).any(|w| w == b"k0=vvvvvv"));
+
+        // Маленький ответ не получает TC и укладывается в лимит как раньше.
+        let one = vec![AdvertiseRequest::parse(&json!({
+            "service": "_airplay._tcp", "instance": "YaJarvis", "port": 7000, "txt": {"pk": "secret"}
+        }))
+        .map(|req| AdvertisedService { owner: "airplay".into(), req })
+        .unwrap()];
+        let q = build_query(0, &[("_airplay._tcp.local", TYPE_PTR, CLASS_IN)]);
+        let (_, _, qs) = parse_questions(&q).unwrap();
+        let resp = build_response_with_services(
+            0, false, &qs, "yajarvis.local", "yajarvis._http._tcp.local", ip, 8080, "lite", "0.11.8", &one, "yajarvis",
+        )
+        .unwrap();
+        assert!(resp.packet.len() <= MAX_MDNS_PACKET);
+        let flags = u16::from_be_bytes([resp.packet[2], resp.packet[3]]);
+        assert_eq!(flags & 0x0200, 0);
+    }
+
+    #[test]
+    fn service_announcement_caps_packet_and_sets_tc() {
+        let mut txt = serde_json::Map::new();
+        for k in 0..32 {
+            txt.insert(format!("k{k:02}"), Value::String("v".repeat(28)));
+        }
+        let service_name = format!("_{}._tcp", "s".repeat(32));
+        let req = AdvertiseRequest::parse(&json!({
+            "service": service_name,
+            "instance": "I".repeat(63),
+            "port": 7000,
+            "txt": Value::Object(txt),
+        }))
+        .unwrap();
+        let host = format!("{}.local", "h".repeat(32));
+        let ann = build_service_announcement(&req, &host, Ipv4Addr::new(192, 168, 2, 72), TTL_DEFAULT);
+        assert!(ann.len() <= MAX_MDNS_PACKET, "announcement {}", ann.len());
+        let flags = u16::from_be_bytes([ann[2], ann[3]]);
+        assert_ne!(flags & 0x0200, 0, "TC bit must be set when TXT/other RR omitted");
+        let ancount = u16::from_be_bytes([ann[6], ann[7]]);
+        assert!(ancount < 4 && ancount > 0, "ancount {ancount}");
     }
 }
