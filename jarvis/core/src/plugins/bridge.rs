@@ -426,6 +426,17 @@ impl Host {
                 self.append_journal(m, text, label).map(|id| json!({"ok": true, "id": id}))
             }
             "network" if has("network") => Ok((self.hooks.network)(&m.id)),
+            "system.volume.get" if has(super::system::PERM_VOLUME) => Ok(self.system_volume_get()),
+            "system.volume.set" if has(super::system::PERM_VOLUME) => self.system_volume_set(m, &params),
+            "system.volume.mute" if has(super::system::PERM_VOLUME) => self.system_volume_mute(m, &params),
+            "system.source.register" if has(super::system::PERM_SOURCE) => self.system_source_register(m, params).await,
+            "system.source.update" if has(super::system::PERM_SOURCE) => self.system_source_update(m, params).await,
+            "system.source.claim" if has(super::system::PERM_SOURCE) => self.system_source_claim(m, params).await,
+            "system.source.release" if has(super::system::PERM_SOURCE) => self.system_source_release(m, params).await,
+            "system.source.status" if has(super::system::PERM_SOURCE) => Ok(self.system_source_status()),
+            "mdns.advertise" if has(super::system::PERM_MDNS) => self.mdns_advertise(m, &params),
+            "mdns.withdraw" if has(super::system::PERM_MDNS) => self.mdns_withdraw(m, &params),
+            "net.status" if has("network") || has(super::system::PERM_MDNS) => Ok(self.net_status()),
             "realtime.event" if m.provides("realtime") => {
                 crate::plugin_voice::on_event(&m.id, params);
                 Ok(Value::Null)
@@ -433,6 +444,43 @@ impl Host {
             "realtime.tool" if m.provides("realtime") => crate::plugin_voice::on_tool(&m.id, params).await,
             _ => Err(format!("Метод «{}» недоступен плагину", clip(method, 60))),
         }
+    }
+}
+
+impl Host {
+    fn push_event_matching(
+        &self,
+        target: Option<&str>,
+        method: &str,
+        params: Value,
+        permissions: &[&str],
+    ) {
+        let runtimes: Vec<Runtime> = {
+            let g = self.inner.lock().unwrap();
+            g.plugins
+                .iter()
+                .filter(|(id, p)| {
+                    target.is_none_or(|t| t == id.as_str())
+                        && p.manifest.api == 2
+                        && permissions.iter().any(|perm| p.manifest.permissions.iter().any(|x| x == perm))
+                })
+                .filter_map(|(_, p)| p.rt.clone())
+                .filter(|rt| rt.running())
+                .collect()
+        };
+        for rt in runtimes {
+            rt.push_event(method, params.clone());
+        }
+    }
+
+    /// Событие системного API всем запущенным плагинам `api: 2` с нужным правом.
+    pub(crate) fn push_event(&self, method: &str, params: Value, permissions: &[&str]) {
+        self.push_event_matching(None, method, params, permissions);
+    }
+
+    /// Событие системного API конкретному плагину (например, `source.preempt` владельцу источника).
+    pub(crate) fn push_event_to(&self, target: &str, method: &str, params: Value, permissions: &[&str]) {
+        self.push_event_matching(Some(target), method, params, permissions);
     }
 }
 

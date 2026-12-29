@@ -18,6 +18,7 @@ pub mod bridge;
 mod process;
 mod llm_stream;
 mod ring;
+pub mod system;
 mod official;
 pub(crate) mod modules;
 #[cfg(feature = "native-plugins")]
@@ -934,6 +935,24 @@ pub struct Hooks {
     pub profiles: Box<dyn Fn() -> Vec<Value> + Send + Sync>,
     pub ask: Box<dyn Fn(String, String, bool) -> BoxFut<Result<String, String>> + Send + Sync>,
     pub transcribe: Box<dyn Fn(String, String, Option<String>) -> BoxFut<Result<String, String>> + Send + Sync>,
+    /// Системная громкость (каноническая `speakervol`): снимок `{percent, muted, ducked}`.
+    pub volume_get: Box<dyn Fn() -> Value + Send + Sync>,
+    /// Выставить Master (percent 0..100, origin для эхо-подавления); вернуть применённый процент.
+    pub volume_set: Box<dyn Fn(i64, &str) -> Result<i64, String> + Send + Sync>,
+    /// Переключить mute колонки.
+    pub volume_mute: Box<dyn Fn(bool, &str) -> Result<(), String> + Send + Sync>,
+    /// Флаги занятости для `system.source.status`: in_call/dialog/house_call/multiroom_active/timers_ringing/alarm.
+    pub system_status: Box<dyn Fn() -> Value + Send + Sync>,
+    /// Синхронизация внешнего источника с музыкальным ядром: (owner, snapshot, released).
+    pub source_sync: Box<dyn Fn(&str, Value, bool) + Send + Sync>,
+    /// Опубликовать mDNS-сервис плагина в общем responder'е ядра.
+    pub mdns_advertise: Box<dyn Fn(&str, crate::mdns::AdvertiseRequest) -> Result<Value, String> + Send + Sync>,
+    /// Снять mDNS-сервис плагина (service, instance).
+    pub mdns_withdraw: Box<dyn Fn(&str, &str, &str) -> Result<Value, String> + Send + Sync>,
+    /// Убрать все mDNS-записи плагина при его остановке/выгрузке.
+    pub mdns_clear: Box<dyn Fn(&str) + Send + Sync>,
+    /// Текущее состояние сети `{iface, ipv4, subnet}`.
+    pub net_status: Box<dyn Fn() -> Value + Send + Sync>,
 }
 
 impl Default for Hooks {
@@ -959,6 +978,15 @@ impl Default for Hooks {
             profiles: Box::new(Vec::new),
             ask: Box::new(|_, _, _| Box::pin(async { Err("Запросы к ассистенту недоступны".to_string()) })),
             transcribe: Box::new(|_, _, _| Box::pin(async { Err("Распознавание речи недоступно".to_string()) })),
+            volume_get: Box::new(|| json!({"percent": 0, "muted": false, "ducked": false})),
+            volume_set: Box::new(|_, _| Err("Громкость колонки недоступна".into())),
+            volume_mute: Box::new(|_, _| Err("Громкость колонки недоступна".into())),
+            system_status: Box::new(|| json!({"in_call": false, "dialog": false, "house_call": false, "multiroom_active": false, "timers_ringing": false, "alarm": false})),
+            source_sync: Box::new(|_, _, _| {}),
+            mdns_advertise: Box::new(|_, _| Err("mDNS недоступен".into())),
+            mdns_withdraw: Box::new(|_, _, _| Err("mDNS недоступен".into())),
+            mdns_clear: Box::new(|_| {}),
+            net_status: Box::new(|| json!({"iface": "wlan0", "ipv4": Value::Null, "subnet": Value::Null})),
         }
     }
 }
@@ -1083,6 +1111,12 @@ impl Runtime {
             #[cfg(feature = "lua")]
             Runtime::Lua(n) => n.emit_event(payload.clone()),
             Runtime::Builtin(_) | Runtime::Official(_) => {}
+        }
+    }
+    /// Событие системного API (`volume.changed`, `source.*`, `net.changed`) Rust-плагину `api: 2`.
+    pub fn push_event(&self, method: &str, params: Value) {
+        if let Runtime::Process(n) = self {
+            n.push_event(method, params);
         }
     }
     pub fn status(&self) -> String {
@@ -1295,6 +1329,8 @@ pub struct Host {
     yandex_accounts: Mutex<Option<Value>>,
     /// Плагин VPN запустился или остановился: адрес туннеля уже другой.
     pub(crate) vpn_changed: tokio::sync::Notify,
+    /// Системный API плагинов: громкость/сеть/реестр внешних источников.
+    pub(crate) system: Mutex<system::SystemState>,
 }
 
 /// Открытый потоковый HTTP-ответ TTS-плагина (PCM или WAV).
@@ -1376,6 +1412,7 @@ impl Host {
             tts_stream_plugins: Mutex::default(),
             yandex_accounts: Mutex::default(),
             vpn_changed: tokio::sync::Notify::new(),
+            system: Mutex::default(),
         });
         let _ = host.self_weak.set(Arc::downgrade(&host));
         host
@@ -1831,6 +1868,7 @@ impl Host {
         }
         self.tts_clients.lock().unwrap().remove(id);
         self.tts_stream_plugins.lock().unwrap().remove(id);
+        self.cleanup_plugin(id);
         if vpn {
             self.vpn_changed.notify_one();
         }
@@ -1851,6 +1889,10 @@ impl Host {
         };
         for rt in rts {
             rt.stop().await;
+        }
+        let ids: Vec<String> = self.inner.lock().unwrap().plugins.keys().cloned().collect();
+        for id in ids {
+            self.cleanup_plugin(&id);
         }
         let builtins: Vec<_> = std::mem::take(&mut *self.builtins.lock().unwrap()).into_values().collect();
         for rt in builtins {

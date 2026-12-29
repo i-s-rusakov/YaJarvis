@@ -548,9 +548,17 @@ async fn run(f: Flags, store: settings::Store) {
             official: Box::new(move |id| cell.get().and_then(|w| w.upgrade()).is_some_and(|h| h.official(id))),
         })
     };
+    let mdns = mdns::MdnsResponder::new(store.clone());
+    let net_state = Arc::new(std::sync::Mutex::new(mdns::current_network_status()));
     let hooks = {
         let st = store.clone();
         let svc = svc.clone();
+        let music_system = music.clone();
+        let music_source = music.clone();
+        let mdns_clear = mdns.clone();
+        let mdns_advertise = mdns.clone();
+        let mdns_withdraw = mdns.clone();
+        let net_initial = net_state.clone();
         plugins::Hooks {
             network: {
                 let proxy = proxy.clone();
@@ -732,10 +740,80 @@ async fn run(f: Flags, store: settings::Store) {
                     }
                 })
             },
+            volume_get: Box::new(|| {
+                serde_json::json!({
+                    "percent": speakervol::speaker_percent().unwrap_or(0).clamp(0, 100),
+                    "muted": speakervol::is_muted(),
+                    "ducked": speakervol::is_ducked(),
+                })
+            }),
+            volume_set: Box::new(|percent, origin| {
+                tokio::task::block_in_place(|| {
+                    speakervol::with_origin(origin, || speakervol::set_volume_percent(percent))
+                })
+            }),
+            volume_mute: Box::new(|muted, origin| {
+                tokio::task::block_in_place(|| {
+                    speakervol::with_origin(origin, || speakervol::set_mute(muted))
+                })
+            }),
+            system_status: {
+                let cell = engine_cell.clone();
+                Box::new(move || {
+                    let music = &music_system;
+                    let Some(e) = cell.get().and_then(std::sync::Weak::upgrade) else {
+                        return serde_json::json!({
+                            "in_call": multiroom::house::in_call(),
+                            "dialog": false,
+                            "house_call": multiroom::house::in_call(),
+                            "multiroom_active": multiroom::active(),
+                            "timers_ringing": false,
+                            "alarm": false,
+                            "local_music": music.state().playing,
+                        });
+                    };
+                    serde_json::json!({
+                        "in_call": multiroom::house::in_call(),
+                        "dialog": e.dialog_active(),
+                        "house_call": multiroom::house::in_call(),
+                        "multiroom_active": multiroom::active(),
+                        "timers_ringing": e.timers.is_ringing(),
+                        "alarm": e.is_alarm_streaming(),
+                        "local_music": music.state().playing,
+                    })
+                })
+            },
+            source_sync: Box::new(move |owner, snapshot, released| {
+                music_source.external_source_update(owner, &snapshot, released);
+            }),
+            mdns_advertise: Box::new(move |owner, req| mdns_advertise.advertise(owner, req)),
+            mdns_withdraw: Box::new(move |owner, service, instance| mdns_withdraw.withdraw(owner, service, instance)),
+            mdns_clear: Box::new(move |owner| {
+                mdns_clear.clear_owner(owner);
+            }),
+            net_status: Box::new(move || net_initial.lock().unwrap().clone()),
             ..Default::default()
         }
     };
     let host = plugins::Host::new(f.data.clone(), hooks);
+    {
+        let weak = Arc::downgrade(&host);
+        speakervol::set_change_listener(move |percent, muted, origin| {
+            if let Some(host) = weak.upgrade() {
+                host.publish_volume_changed(percent, muted, origin);
+            }
+        });
+    }
+    {
+        let weak = Arc::downgrade(&host);
+        let net_state = net_state.clone();
+        mdns.set_network_listener(move |info| {
+            *net_state.lock().unwrap() = info.clone();
+            if let Some(host) = weak.upgrade() {
+                host.publish_net_changed(info);
+            }
+        });
+    }
     let _ = host_cell.set(Arc::downgrade(&host));
     {
         // Громкость меняют и из потоков без tokio: рассылаем через рантайм.
@@ -1303,10 +1381,27 @@ async fn run(f: Flags, store: settings::Store) {
         let e = Arc::downgrade(&engine);
         let duck_store = store.clone();
         music::alice_duck_loop(
-            music,
+            music.clone(),
             move || e.upgrade().is_some_and(|e| e.ducks_music()),
             move || duck_store.with(|s| s.alice_duck),
         );
+        // Звонок в доме (house call) выше кастинга: ставим внешний/локальный источник на паузу и возобновляем.
+        let (call_music, call_host) = (music, host.clone());
+        tokio::spawn(async move {
+            let mut token: Option<music::VoicePauseToken> = None;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                if multiroom::house::in_call() {
+                    if token.is_none() {
+                        token = call_music.pause_for_reason(&call_host, "call").await;
+                    }
+                } else if let Some(tok) = token.take() {
+                    if call_music.resume_if_voice_paused(&call_host, &tok).await {
+                        log::info!("музыка: звонок завершён, продолжаю источник");
+                    }
+                }
+            }
+        });
     }
     memory.set_summarizer(Some(engine.summarizer()));
     log::info!("запуск: включаю распознавание");
@@ -1317,7 +1412,7 @@ async fn run(f: Flags, store: settings::Store) {
     mp3_stream::set_room(store.with(|s|s.room_eq));
     log::info!("запуск: готовлю веб-панель");
     wake_prep::start(timers.clone(), store.clone(), host.clone(), engine.clone());
-    let app = web::Web::new(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio);
+    let app = web::Web::new_with_mdns(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio, mdns.clone());
     app.wifi_setup.spawn_boot_watchdog();
     maintenance::spawn(&app);
     watchdog::spawn(&app);

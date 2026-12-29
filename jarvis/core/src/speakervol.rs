@@ -4,6 +4,7 @@
 
 use crate::{alice, led::Leds, settings::Store};
 use std::{
+    cell::RefCell,
     collections::{HashMap, VecDeque},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -192,6 +193,41 @@ fn native_coming(log: &str, dir: i64, hit_ms: i64, end_ms: i64, tz: &jiff::tz::T
             (at >= hit_ms.saturating_sub(back) && at <= end_ms).then_some(wait)
         })
         .max()
+}
+
+type VolumeListener = Box<dyn Fn(i64, bool, &str) + Send + Sync>;
+static VOLUME_LISTENER: OnceLock<VolumeListener> = OnceLock::new();
+thread_local! {
+    /// Источник изменения (id плагина/origin) на время синхронного вызова из системного API.
+    static VOLUME_ORIGIN: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Пометить изменения громкости внутри `f` как пришедшие от плагина/источника `origin`.
+pub fn with_origin<T>(origin: &str, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<String>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            VOLUME_ORIGIN.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = VOLUME_ORIGIN.with(|cell| cell.replace(Some(origin.to_owned())));
+    let _guard = Guard(prev);
+    f()
+}
+
+fn change_origin() -> String {
+    VOLUME_ORIGIN.with(|cell| cell.borrow().clone()).unwrap_or_else(|| "system".into())
+}
+
+/// Слушатель изменений Master (для события `volume.changed` плагинам). Ставится один раз ядром.
+pub fn set_change_listener(f: impl Fn(i64, bool, &str) + Send + Sync + 'static) {
+    let _ = VOLUME_LISTENER.set(Box::new(f));
+}
+
+fn notify_volume_changed() {
+    let Some(listener) = VOLUME_LISTENER.get() else { return };
+    let Some(pct) = speaker_percent() else { return };
+    listener(pct.clamp(0, 100), is_muted(), &change_origin());
 }
 
 fn native_steps(log: &str, dir: i64, hit_ms: i64, end_ms: i64, tz: &jiff::tz::TimeZone) -> Vec<NativeStep> {
@@ -437,7 +473,9 @@ pub fn set_volume_percent_from_sync(pct: i64) -> Result<i64, String> {
         log::debug!("ночной режим: синхронизация {target}% отклонена, остаётся {current}%");
         return Ok(current);
     }
-    apply_volume_percent(pct)
+    let applied = apply_volume_percent(pct)?;
+    notify_volume_changed();
+    Ok(applied)
 }
 
 /// Пульт плагина должен знать дискретность шкалы перед регистрацией плеера.
@@ -522,7 +560,10 @@ pub fn set_volume_level_fine(level: f64) -> Result<f64, String> {
     let _write = VOLUME_WRITE.lock().unwrap();
     if is_alarm_vol_active() || is_alice_available() {
         let lvl = level.round() as i64;
-        apply_volume_level(lvl)?;
+        let result = apply_volume_level(lvl);
+        drop(_write);
+        result?;
+        volume_changed(lvl * 10);
         return Ok(lvl as f64);
     }
     let master = direct_master_pct_f(level);
@@ -582,15 +623,17 @@ pub fn update_live_volume(level_0_10: f64) {
         static LAST_LIVE_PCT: LazyLock<Mutex<Option<i64>>> = LazyLock::new(Mutex::default);
         let pct = ((clamped * 2.0).round() * 5.0) as i64;
         let prev = LAST_LIVE_PCT.lock().unwrap().replace(pct);
-        if prev.is_some_and(|old| old != pct) && !VOL.lock().unwrap().busy {
+        if prev.is_some_and(|old| old != pct) {
+            let busy = VOL.lock().unwrap().busy;
             // Одна служебная запись — одно сообщение Алисы: дальше громкость меняет уже человек.
-            let service = SERVICE_VOLUME.lock().unwrap().take()
+            let service = !busy && SERVICE_VOLUME.lock().unwrap().take()
                 .is_some_and(|(own, at)| own == pct && at.elapsed() < Duration::from_secs(10));
             if service {
                 crate::multiroom::house::on_local_volume_changed(pct);
-            } else {
+            } else if !busy {
                 volume_changed(pct);
             }
+            notify_volume_changed();
         }
     }
 }
@@ -659,12 +702,14 @@ static SERVICE_VOLUME: Mutex<Option<(i64, Instant)>> = Mutex::new(None);
 fn service_volume_changed(pct: i64) {
     *SERVICE_VOLUME.lock().unwrap() = Some((pct, Instant::now()));
     crate::multiroom::house::on_local_volume_changed(pct);
+    notify_volume_changed();
 }
 
 /// Громкость поменял человек: синхронизация дома и событие плагинам. Приглушение под разговор
 /// сюда не приходит, а подъём будильника пропускаем.
 fn volume_changed(pct: i64) {
     crate::multiroom::house::on_local_volume_changed(pct);
+    notify_volume_changed();
     let Some(emit) = VOLUME_EVENT.get() else { return };
     if is_alarm_vol_active() {
         return;
@@ -1396,11 +1441,14 @@ fn set_direct_volume(lvl: i64) -> Result<(), String> {
 }
 
 pub fn set_mute(mute: bool) -> Result<(), String> {
-    let _write = VOLUME_WRITE.lock().unwrap();
-    apply_mute(mute)?;
-    if let Some(a) = ALARM_VOL.lock().unwrap().as_mut() {
-        a.ramp_paused = true;
+    {
+        let _write = VOLUME_WRITE.lock().unwrap();
+        apply_mute(mute)?;
+        if let Some(a) = ALARM_VOL.lock().unwrap().as_mut() {
+            a.ramp_paused = true;
+        }
     }
+    notify_volume_changed();
     Ok(())
 }
 
@@ -1816,11 +1864,15 @@ pub(crate) fn set_alice_volume_quiet(lvl: i64) -> Result<(), String> {
 
 fn set_volume_internal(lvl: i64, refuse_alarm: bool) -> Result<(), String> {
     let clamped = lvl.clamp(0, 10);
-    let _write = VOLUME_WRITE.lock().unwrap();
-    if refuse_alarm && is_alarm_vol_active() {
-        return Err("громкость сейчас у будильника".into());
+    {
+        let _write = VOLUME_WRITE.lock().unwrap();
+        if refuse_alarm && is_alarm_vol_active() {
+            return Err("громкость сейчас у будильника".into());
+        }
+        apply_volume_level(clamped)?;
     }
-    apply_volume_level(clamped)
+    notify_volume_changed();
+    Ok(())
 }
 
 fn mini1_direct_active() -> bool {

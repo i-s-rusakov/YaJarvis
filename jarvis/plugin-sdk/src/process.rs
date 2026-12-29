@@ -156,7 +156,54 @@ impl HostLink {
         self.call("dialog.complete", json!({"ticket":ticket, "result":result}), std::time::Duration::from_secs(5))
             .await.map(|_| ())
     }
-
+    /// Системная громкость (право `system.volume`): `{percent, muted, ducked}`.
+    pub async fn volume_get(&self) -> Result<Value, String> {
+        self.call("system.volume.get", Value::Null, std::time::Duration::from_secs(3)).await
+    }
+    /// Выставить системную громкость 0..100 (право `system.volume`); `origin` — для эхо-подавления.
+    pub async fn volume_set(&self, percent: i64, origin: &str) -> Result<Value, String> {
+        self.call("system.volume.set", json!({"percent": percent, "origin": origin}), std::time::Duration::from_secs(8)).await
+    }
+    /// Переключить mute колонки (право `system.volume`).
+    pub async fn volume_mute(&self, muted: bool, origin: &str) -> Result<Value, String> {
+        self.call("system.volume.mute", json!({"muted": muted, "origin": origin}), std::time::Duration::from_secs(8)).await
+    }
+    /// Зарегистрировать внешний источник (право `system.source`).
+    pub async fn source_register(&self, source: Value) -> Result<Value, String> {
+        self.call("system.source.register", source, std::time::Duration::from_secs(5)).await
+    }
+    /// Обновить зарегистрированный источник (право `system.source`).
+    pub async fn source_update(&self, source: Value) -> Result<Value, String> {
+        self.call("system.source.update", source, std::time::Duration::from_secs(5)).await
+    }
+    /// Захватить эксклюзивное владение источников (право `system.source`).
+    pub async fn source_claim(&self, id: Option<&str>) -> Result<Value, String> {
+        let params = id.map_or(Value::Null, |id| json!({"id": id}));
+        self.call("system.source.claim", params, std::time::Duration::from_secs(5)).await
+    }
+    /// Освободить источник и снять его из реестра (право `system.source`).
+    pub async fn source_release(&self, id: Option<&str>) -> Result<Value, String> {
+        let params = id.map_or(Value::Null, |id| json!({"id": id}));
+        self.call("system.source.release", params, std::time::Duration::from_secs(5)).await
+    }
+    /// Состояние источников/preemption (право `system.source`).
+    pub async fn source_status(&self) -> Result<Value, String> {
+        self.call("system.source.status", Value::Null, std::time::Duration::from_secs(3)).await
+    }
+    /// Опубликовать сервис в общем mDNS-ответчике (право `system.mdns`).
+    pub async fn mdns_advertise(&self, service: &str, instance: &str, port: u16, txt: Value, host: Option<&str>) -> Result<Value, String> {
+        self.call("mdns.advertise", json!({
+            "service": service, "instance": instance, "port": port, "txt": txt, "host": host,
+        }), std::time::Duration::from_secs(5)).await
+    }
+    /// Снять сервис из mDNS-ответчика (право `system.mdns`).
+    pub async fn mdns_withdraw(&self, service: &str, instance: &str) -> Result<Value, String> {
+        self.call("mdns.withdraw", json!({"service": service, "instance": instance}), std::time::Duration::from_secs(5)).await
+    }
+    /// Текущий адрес/подсеть (право `network` или `system.mdns`).
+    pub async fn net_status(&self) -> Result<Value, String> {
+        self.call("net.status", Value::Null, std::time::Duration::from_secs(3)).await
+    }
     /// Событие Realtime-разговора (`provides: ["realtime"]`).
     pub async fn realtime_event(&self, id: &str, kind: &str, value: Value, last: bool) -> Result<(), String> {
         self.call("realtime.event", json!({"id": id, "kind": kind, "value": value, "final": last}), std::time::Duration::from_secs(5))

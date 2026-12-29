@@ -387,10 +387,11 @@ impl Process {
                 if matches!(exit, Exit::Stop) {
                     break;
                 }
-                if let Some(host) = host.upgrade()
-                    && (exit_manifest.provides("music") || exit_manifest.provides("youtube"))
-                {
-                    (host.hooks.event)(&exit_manifest, "exit", Value::Null);
+                if let Some(host) = host.upgrade() {
+                    host.cleanup_plugin(id);
+                    if exit_manifest.provides("music") || exit_manifest.provides("youtube") {
+                        (host.hooks.event)(&exit_manifest, "exit", Value::Null);
+                    }
                 }
                 let mut delay = Duration::ZERO;
                 if started.elapsed() >= Duration::from_secs(60) {
@@ -507,10 +508,11 @@ impl Process {
                 peer.close();
                 let _ = child.kill().await;
                 group.kill();
-                if let Some(host) = host.upgrade()
-                    && (m.provides("music") || m.provides("youtube"))
-                {
-                    (host.hooks.event)(&m, "exit", Value::Null);
+                if let Some(host) = host.upgrade() {
+                    host.cleanup_plugin(id);
+                    if m.provides("music") || m.provides("youtube") {
+                        (host.hooks.event)(&m, "exit", Value::Null);
+                    }
                 }
                 alive.send_replace(ProcessState::Restarting);
                 if started.elapsed() >= Duration::from_secs(60) {
@@ -594,6 +596,22 @@ impl Process {
     pub(super) fn stream_connection(&self) -> Option<Connection> {
         let link = self.rpc.as_ref()?.lock().ok()?;
         link.as_ref().filter(|link| link.peer.running()).cloned()
+    }
+
+    /// Событие системного API (`volume.changed`, `source.changed`, `net.changed`):
+    /// только для плагинов `api: 2`, без ожидания ответа.
+    pub fn push_event(&self, method: &str, params: Value) {
+        if self.rpc.is_none() {
+            return;
+        }
+        if let Some(peer) = self.peer() {
+            let method = method.to_owned();
+            self.runtime.spawn(async move {
+                if let Err(error) = peer.call(&method, params, Duration::from_secs(2)).await {
+                    log::debug!("плагины: событие {method} не доставлено: {error}");
+                }
+            });
+        }
     }
 
     /// Без ожидания ответа: событие или настройки.
@@ -1121,5 +1139,141 @@ fn main() -> io::Result<()> {
         let mut full = json!({});
         add_turn(&mut full, &turn, None, true);
         assert_eq!(full, json!({"user_turn_id": 7, "recognized": false, "user_text": "напиши маме", "recent": ["привет"]}));
+    }
+
+    #[tokio::test]
+    async fn api2_system_events_are_pushed_to_permitted_plugin() {
+        let dir = std::env::temp_dir().join(format!("jarvis-system-events-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("events_fixture.rs");
+        let exe = dir.join(format!("events_fixture{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&source, r##"
+use std::io::{self, Read, Write};
+fn read(input: &mut impl Read) -> io::Result<String> {
+    let mut len = [0; 4];
+    input.read_exact(&mut len)?;
+    let mut body = vec![0; u32::from_le_bytes(len) as usize];
+    input.read_exact(&mut body)?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+fn write(out: &mut impl Write, s: &str) -> io::Result<()> {
+    out.write_all(&(s.len() as u32).to_le_bytes())?;
+    out.write_all(s.as_bytes())?;
+    out.flush()
+}
+fn id_of(s: &str) -> String {
+    let i = s.find("\"id\":").unwrap() + 5;
+    s[i..].chars().take_while(|c| c.is_ascii_digit()).collect()
+}
+fn main() -> io::Result<()> {
+    let mut input = io::stdin().lock();
+    let mut out = io::stdout().lock();
+    loop {
+        let Ok(req) = read(&mut input) else { return Ok(()) };
+        let id = id_of(&req);
+        if req.contains("\"method\":\"init\"") {
+            write(&mut out, &format!(r#"{{"id":{id},"result":{{"api":2,"tools":[]}}}}"#))?;
+        } else if req.contains("\"method\":\"shutdown\"") {
+            let _ = write(&mut out, &format!(r#"{{"id":{id},"result":null}}"#));
+            return Ok(());
+        } else if req.contains("\"method\":\"volume.changed\"")
+            || req.contains("\"method\":\"source.changed\"")
+            || req.contains("\"method\":\"source.preempt\"")
+            || req.contains("\"method\":\"net.changed\"")
+        {
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open("events.log")?;
+            f.write_all(req.as_bytes())?;
+            f.write_all(b"\n")?;
+            write(&mut out, &format!(r#"{{"id":{id},"result":null}}"#))?;
+        } else {
+            write(&mut out, &format!(r#"{{"id":{id},"result":null}}"#))?;
+        }
+    }
+}
+"##).unwrap();
+        assert!(
+            std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+                .arg(&source)
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let volume = Arc::new(std::sync::Mutex::new((50i64, false, false)));
+        let v1 = volume.clone();
+        let v2 = volume.clone();
+        let v3 = volume.clone();
+        let hooks = super::super::Hooks {
+            volume_get: Box::new(move || {
+                let v = *v1.lock().unwrap();
+                json!({"percent": v.0, "muted": v.1, "ducked": v.2})
+            }),
+            volume_set: Box::new(move |pct, _| {
+                let mut v = v2.lock().unwrap();
+                v.0 = pct;
+                Ok(pct)
+            }),
+            volume_mute: Box::new(move |muted, _| {
+                v3.lock().unwrap().1 = muted;
+                Ok(())
+            }),
+            net_status: Box::new(|| json!({"iface": "wlan0", "ipv4": "192.168.2.72", "subnet": "192.168.2.0/24"})),
+            ..Default::default()
+        };
+        let host = super::super::Host::new(dir.clone(), hooks);
+        let manifest = Manifest {
+            id: "events".into(),
+            name: "Events".into(),
+            version: "1.0.0".into(),
+            kind: "rust".into(),
+            api: 2,
+            provides: vec!["music".into()],
+            permissions: vec!["system.volume".into(), "system.source".into(), "system.mdns".into(), "network".into()],
+            main: exe.file_name().unwrap().to_string_lossy().into(),
+            ..Default::default()
+        };
+        let process = Process::start(&manifest, &dir, Arc::downgrade(&host), Value::Null, Map::new())
+            .await
+            .unwrap();
+        host.inner.lock().unwrap().plugins.insert(
+            "events".into(),
+            super::super::Plugin {
+                manifest: manifest.clone(),
+                dir: dir.clone(),
+                rt: Some(super::super::Runtime::Process(process)),
+                err: String::new(),
+            },
+        );
+        let vol = host
+            .plugin_rpc(&manifest, "system.volume.set", json!({"percent": 37, "origin": "events"}))
+            .await
+            .unwrap();
+        assert_eq!(vol, json!({"percent": 37}));
+        assert!(host
+            .plugin_rpc(
+                &manifest,
+                "system.source.register",
+                json!({"kind": "airplay", "title": "Track", "playing": true}),
+            )
+            .await
+            .is_ok());
+        assert!(host.publish_net_changed(json!({"iface": "wlan0", "ipv4": "192.168.2.72", "subnet": "192.168.2.0/24"})));
+        let log = dir.join("events.log");
+        let mut body = String::new();
+        for _ in 0..100 {
+            body = std::fs::read_to_string(&log).unwrap_or_default();
+            if body.lines().count() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let lines: Vec<&str> = body.lines().collect();
+        assert!(lines.iter().any(|l| l.contains("\"method\":\"volume.changed\"") && l.contains("\"origin\":\"events\"") && l.contains("\"percent\":37") && l.contains("\"seq\":")), "{body}");
+        assert!(lines.iter().any(|l| l.contains("\"method\":\"source.changed\"") && l.contains("airplay") && l.contains("Track")), "{body}");
+        assert!(lines.iter().any(|l| l.contains("\"method\":\"net.changed\"") && l.contains("192.168.2.72") && l.contains("192.168.2.0/24")), "{body}");
+        host.stop("events").await;
+        assert!(std::fs::read_to_string(&log).unwrap().lines().count() >= 3);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

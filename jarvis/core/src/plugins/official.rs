@@ -100,6 +100,7 @@ impl Official {
                 if exit_manifest.provides("vpn") {
                     host.vpn_changed.notify_one();
                 }
+                host.cleanup_plugin(&exit_manifest.id);
                 if exit_manifest.provides("music") || exit_manifest.provides("youtube") {
                     (host.hooks.event)(&exit_manifest, "exit", Value::Null);
                 }
