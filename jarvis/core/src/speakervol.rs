@@ -3153,4 +3153,21 @@ mod voice_step_tests {
         assert!(!proc_net_has_listener(&other_port, 9875));
         assert!(!proc_net_has_listener(hdr, 9875));
     }
+
+    #[test]
+    fn with_origin_is_scoped_nested_and_restored() {
+        assert_eq!(change_origin(), "system");
+        assert_eq!(with_origin("youtube", || change_origin()), "youtube");
+        assert_eq!(with_origin("airplay", || {
+            let inner = change_origin();
+            let nested = with_origin("call", || change_origin());
+            assert_eq!(change_origin(), "airplay");
+            (inner, nested)
+        }), ("airplay".to_string(), "call".to_string()));
+        assert_eq!(change_origin(), "system");
+        let panicked = std::panic::catch_unwind(|| with_origin("boom", || -> () { panic!("x") }));
+        assert!(panicked.is_err());
+        assert_eq!(change_origin(), "system");
+        std::thread::spawn(|| assert_eq!(change_origin(), "system")).join().unwrap();
+    }
 }

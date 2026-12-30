@@ -96,6 +96,7 @@ pub struct Web {
 pub type App = Arc<Web>;
 
 impl Web {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         store: Store,
         plugins: Arc<Host>,

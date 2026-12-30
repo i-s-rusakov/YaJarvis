@@ -100,10 +100,6 @@ pub(crate) struct SystemState {
     pub source_seq: u64,
 }
 
-fn bad(msg: impl Into<String>) -> String {
-    msg.into()
-}
-
 fn clean_text(s: &str, max: usize, allow_empty: bool) -> Result<String, String> {
     if s.chars().any(|c| c == '\0' || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))) {
         return Err("строка содержит недопустимые управляющие символы".into());
@@ -529,16 +525,22 @@ impl Host {
 
     /// id источника по умолчанию для update/claim/release: активный/последний источник
     /// плагина, если он уже зарегистрирован, иначе id плагина.
+    /// Источник владельца для выбора по умолчанию: активный, затем играющий/паузнутый,
+    /// затем последний обновлённый. Один и тот же выбор во всех методах (детерминированно).
+    fn owner_source<'a>(state: &'a SystemState, owner: &str) -> Option<&'a SourceEntry> {
+        state
+            .sources
+            .values()
+            .filter(|s| s.owner == owner)
+            .max_by_key(|s| (s.active(), s.playing, s.paused, s.updated_seq))
+    }
+
     fn resolve_source_id(&self, m: &Manifest, params: &Value) -> Result<String, String> {
         if let Some(id) = parse_source_id(m, params, false)? {
             return Ok(id);
         }
         let st = self.system.lock().unwrap();
-        Ok(st
-            .sources
-            .values()
-            .filter(|s| s.owner == m.id)
-            .max_by_key(|s| (s.playing, s.paused, s.updated_seq))
+        Ok(Self::owner_source(&st, &m.id)
             .map(|s| s.id.clone())
             .unwrap_or_else(|| m.id.clone()))
     }
@@ -679,6 +681,7 @@ impl Host {
                         *sid != &id
                             && s.active()
                             && s.owner != m.id
+                            && s.preempted.as_deref() != Some("switch")
                             && (s.playing || s.paused || Some((*sid).clone()) == st.claim || was_active.as_deref() == Some(sid.as_str()))
                     })
                     .map(|(sid, _)| sid.clone())
@@ -722,24 +725,32 @@ impl Host {
         let id = self.resolve_source_id(m, &params)?;
         let (snapshot, became_active, preempted) = {
             let mut st = self.system.lock().unwrap();
-            {
+            let (was_active, was_playing) = {
                 let Some(entry) = st.sources.get_mut(&id) else {
                     return Err(format!("источник «{id}» не зарегистрирован"));
                 };
                 if entry.owner != m.id {
                     return Err(format!("источник «{id}» принадлежит другому плагину"));
                 }
+                let was = (entry.active(), entry.playing);
                 entry.apply(params)?;
                 if !entry.playing && entry.preempted.as_deref() == Some("switch") {
                     entry.preempted = None;
                 }
-            }
+                if !entry.active() && entry.preempted.is_some() {
+                    entry.preempted = None;
+                }
+                was
+            };
             let seq = st.source_seq.wrapping_add(1);
             st.source_seq = seq;
             let (became_active, active_now, owner) = {
                 let entry = st.sources.get_mut(&id).unwrap();
                 entry.updated_seq = seq;
-                (entry.playing || entry.paused, entry.active(), entry.owner.clone())
+                let active_now = entry.active();
+                // Только переход в активность/игру, а не каждое метаданное обновление.
+                let became_active = (!was_active && active_now) || (!was_playing && entry.playing);
+                (became_active, active_now, entry.owner.clone())
             };
             let mut preempted = Vec::new();
             if active_now && became_active {
@@ -751,6 +762,7 @@ impl Host {
                         *sid != &id
                             && s.active()
                             && s.owner != owner
+                            && s.preempted.as_deref() != Some("switch")
                             && (s.playing || s.paused || Some((*sid).clone()) == claim)
                     })
                     .map(|(sid, _)| sid.clone())
@@ -896,47 +908,52 @@ impl Host {
     #[cfg(test)]
     pub(crate) fn source_for_owner(&self, owner: &str) -> Option<Value> {
         let st = self.system.lock().unwrap();
-        st.sources
-            .values()
-            .filter(|s| s.owner == owner)
-            .max_by_key(|s| (s.playing, s.paused, s.updated_seq))
-            .map(SourceEntry::snapshot)
+        Self::owner_source(&st, owner).map(SourceEntry::snapshot)
     }
 
     pub(crate) fn source_allows_pause(&self, owner: &str) -> bool {
         let st = self.system.lock().unwrap();
-        match st.sources.values().find(|s| s.owner == owner) {
+        match Self::owner_source(&st, owner) {
             Some(entry) => entry.allows_pause(),
             None => true,
         }
     }
 
-    /// Голос/звонок вытесняет активный внешний источник: пометить и уведомить плагин.
+    /// Голос/звонок вытесняет активный внешний источник: пометить, уведомить плагин
+    /// (`source.preempt`) и разослать `source.changed` затронутым владельцам.
     pub(crate) fn source_begin_preempt(&self, owner: &str, by: &str, action: &str) {
-        let ids: Vec<String> = {
+        let changed: Vec<(String, Value)> = {
             let mut st = self.system.lock().unwrap();
-            let ids: Vec<String> = st
-                .sources
-                .values_mut()
-                .filter(|s| s.owner == owner && s.active())
-                .map(|s| {
-                    s.preempted = Some(by.to_owned());
-                    s.id.clone()
-                })
-                .collect();
-            ids
+            let mut changed = Vec::new();
+            for s in st.sources.values_mut().filter(|s| s.owner == owner && s.active()) {
+                if s.preempted.as_deref() == Some(by) {
+                    continue;
+                }
+                s.preempted = Some(by.to_owned());
+                changed.push((s.id.clone(), s.snapshot()));
+            }
+            changed
         };
-        for id in ids {
-            self.apply_source_preempt_event(owner, &id, by, by, action);
+        for (id, snapshot) in &changed {
+            self.apply_source_preempt_event(owner, id, by, by, action);
+            self.apply_source_event("preempted", snapshot.clone());
         }
     }
 
     pub(crate) fn source_end_preempt(&self, owner: &str, by: &str) {
-        let mut st = self.system.lock().unwrap();
-        for s in st.sources.values_mut().filter(|s| s.owner == owner) {
-            if s.preempted.as_deref() == Some(by) {
-                s.preempted = None;
+        let changed: Vec<Value> = {
+            let mut st = self.system.lock().unwrap();
+            let mut changed = Vec::new();
+            for s in st.sources.values_mut().filter(|s| s.owner == owner) {
+                if s.preempted.as_deref() == Some(by) {
+                    s.preempted = None;
+                    changed.push(s.snapshot());
+                }
             }
+            changed
+        };
+        for snapshot in changed {
+            self.apply_source_event("preempt_cleared", snapshot);
         }
     }
 
@@ -1342,6 +1359,28 @@ mod tests {
             assert!(host.source_allows_pause("cast-a"));
         });
         assert!(mock.mdns.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn source_update_error_keeps_seq_and_pause_capability_is_deterministic() {
+        let mock = Mock::new();
+        let (host, dir) = host(&mock);
+        let a = manifest("cast-a", 2, &[PERM_SOURCE]);
+        host.system_source_register(&a, json!({"id": "a-1", "kind": "dlna", "playing": true})).await.unwrap();
+        let seq = host.system.lock().unwrap().source_seq;
+        // Ошибка валидации не меняет source_seq и запись.
+        assert!(host.system_source_update(&a, json!({"id": "a-1", "title": "New", "volume": 999})).await.is_err());
+        assert_eq!(host.system.lock().unwrap().source_seq, seq);
+        assert_eq!(host.source_for_owner("cast-a").unwrap()["title"], "");
+        host.system_source_update(&a, json!({"id": "a-1", "title": "ok"})).await.unwrap();
+        assert_eq!(host.system.lock().unwrap().source_seq, seq + 1);
+
+        // Два источника одного владельца: выбор для pause не зависит от лексикографического id.
+        host.system_source_register(&a, json!({"id": "a-2", "kind": "airplay", "playing": true, "capabilities": ["stop"]})).await.unwrap();
+        assert!(!host.source_allows_pause("cast-a"));
+        host.system_source_update(&a, json!({"id": "a-1", "playing": true, "capabilities": ["pause"]})).await.unwrap();
+        assert!(host.source_allows_pause("cast-a"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

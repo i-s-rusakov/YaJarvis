@@ -599,16 +599,18 @@ impl Process {
     }
 
     /// Событие системного API (`volume.changed`, `source.changed`, `net.changed`):
-    /// только для плагинов `api: 2`, без ожидания ответа.
+    /// только для плагинов `api: 2`, без ожидания ответа. Доставка best-effort: порядок
+    /// между событиями не гарантируется, при переполнении канала событие теряется
+    /// (для громкости есть `seq`, для источников — запрос `system.source.status`).
     pub fn push_event(&self, method: &str, params: Value) {
         if self.rpc.is_none() {
             return;
         }
-        if let Some(peer) = self.peer() {
+        if let Some((peer, _)) = self.peer() {
             let method = method.to_owned();
             self.runtime.spawn(async move {
                 if let Err(error) = peer.call(&method, params, Duration::from_secs(2)).await {
-                    log::debug!("плагины: событие {method} не доставлено: {error}");
+                    log::debug!("плагины: событие {method} не доставлено: {}", super::clip(&error, 200));
                 }
             });
         }
@@ -1273,6 +1275,42 @@ fn main() -> io::Result<()> {
         assert!(lines.iter().any(|l| l.contains("\"method\":\"volume.changed\"") && l.contains("\"origin\":\"events\"") && l.contains("\"percent\":37") && l.contains("\"seq\":")), "{body}");
         assert!(lines.iter().any(|l| l.contains("\"method\":\"source.changed\"") && l.contains("airplay") && l.contains("Track")), "{body}");
         assert!(lines.iter().any(|l| l.contains("\"method\":\"net.changed\"") && l.contains("192.168.2.72") && l.contains("192.168.2.0/24")), "{body}");
+
+        // Второй владелец вытесняет источник events: source.preempt + source.changed.
+        let other = Manifest { id: "other".into(), name: "Other".into(), kind: "rust".into(), api: 2, permissions: vec!["system.source".into()], ..Default::default() };
+        host.plugin_rpc(&other, "system.source.register", json!({"id": "other-1", "kind": "dlna", "playing": true})).await.unwrap();
+        let read_log = || std::fs::read_to_string(&log).unwrap_or_default();
+        let preempt_count = |b: &str| b.lines().filter(|l| l.contains("\"method\":\"source.preempt\"")).count();
+        for _ in 0..100 {
+            if preempt_count(&read_log()) >= 1 { break; }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let body = read_log();
+        assert!(body.lines().any(|l| l.contains("\"method\":\"source.preempt\"") && l.contains("\"by\":\"other-1\"") && l.contains("\"reason\":\"switch\"") && l.contains("\"action\":\"stop\"")), "{body}");
+        let before = preempt_count(&body);
+        // Повторные метаданные/позиция уже играющего источника не вытесняют заново.
+        host.plugin_rpc(&manifest, "system.source.update", json!({"id": "events", "title": "Track 2", "playing": true})).await.unwrap();
+        host.plugin_rpc(&manifest, "system.source.update", json!({"id": "events", "position": 5.0})).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(preempt_count(&read_log()), before, "source.update не должен повторять preempt");
+
+        // Голос/звонок: source.preempt при установке и source.changed при снятии preempted.
+        host.source_begin_preempt("events", "voice", "pause");
+        for _ in 0..100 {
+            if read_log().lines().any(|l| l.contains("\"method\":\"source.preempt\"") && l.contains("\"by\":\"voice\"") && l.contains("\"action\":\"pause\"")) { break; }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let body = read_log();
+        assert!(body.lines().any(|l| l.contains("\"method\":\"source.preempt\"") && l.contains("\"by\":\"voice\"") && l.contains("\"action\":\"pause\"")), "{body}");
+        host.source_end_preempt("events", "voice");
+        for _ in 0..100 {
+            if read_log().lines().any(|l| l.contains("\"method\":\"source.changed\"") && l.contains("preempt_cleared")) { break; }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let body = read_log();
+        assert!(body.lines().any(|l| l.contains("\"method\":\"source.changed\"") && l.contains("preempt_cleared")), "{body}");
+        assert_eq!(host.system_source_status()["sources"].as_array().unwrap().iter().find(|s| s["id"] == "events").unwrap()["preempted"], Value::Null);
+
         host.stop("events").await;
         assert!(std::fs::read_to_string(&log).unwrap().lines().count() >= 3);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1360,6 +1398,7 @@ fn main() -> io::Result<()> {
             },
         );
         let music = crate::music::Music::default();
+        music.set_host(Arc::downgrade(&host));
         music.event_from(
             "cast",
             "music.state",
@@ -1436,6 +1475,27 @@ fn main() -> io::Result<()> {
         let status = host.plugin_rpc(&manifest, "system.source.status", Value::Null).await.unwrap();
         let src = status["sources"].as_array().unwrap().iter().find(|s| s["id"] == "cast-1").unwrap().clone();
         assert_eq!(src["preempted"], Value::Null);
+
+        // Отмена автовозобновления (смена трека/стоп) снимает preempted, даже если resume не вызывался.
+        let cancel_token = music.pause_for_reason(&host, "voice").await.expect("cancel token");
+        let status = host.plugin_rpc(&manifest, "system.source.status", Value::Null).await.unwrap();
+        assert_eq!(status["sources"][0]["preempted"], "voice");
+        music.event_from(
+            "cast",
+            "music.state",
+            json!({"active": true, "playing": true, "paused": false, "cur": {"ID": "cast:track-42", "Title": "Song"}, "pos": 12.0, "dur": 100.0, "status": "Cast"}),
+        );
+        assert!(!music.resume_if_voice_paused(&host, &cancel_token).await);
+        let status = host.plugin_rpc(&manifest, "system.source.status", Value::Null).await.unwrap();
+        assert_eq!(status["sources"][0]["preempted"], Value::Null);
+
+        // Неудачный resume (трек/состояние сменились) тоже не оставляет stale preempted.
+        let fail_token = music.pause_for_reason(&host, "call").await.expect("fail token");
+        assert_eq!(host.plugin_rpc(&manifest, "system.source.status", Value::Null).await.unwrap()["sources"][0]["preempted"], "call");
+        music.cancel_voice_resume();
+        let status = host.plugin_rpc(&manifest, "system.source.status", Value::Null).await.unwrap();
+        assert_eq!(status["sources"][0]["preempted"], Value::Null);
+        assert!(!music.resume_if_voice_paused(&host, &fail_token).await);
 
         host.stop("cast").await;
         std::fs::remove_dir_all(dir).unwrap();

@@ -549,7 +549,10 @@ async fn run(f: Flags, store: settings::Store) {
         })
     };
     let mdns = mdns::MdnsResponder::new(store.clone());
-    let net_state = Arc::new(std::sync::Mutex::new(mdns::current_network_status()));
+    let net_status = tokio::task::spawn_blocking(mdns::current_network_status)
+        .await
+        .unwrap_or_else(|_| serde_json::json!({"iface": "wlan0", "ipv4": null, "subnet": null}));
+    let net_state = Arc::new(std::sync::Mutex::new(net_status));
     let hooks = {
         let st = store.clone();
         let svc = svc.clone();
@@ -740,10 +743,12 @@ async fn run(f: Flags, store: settings::Store) {
                 })
             },
             volume_get: Box::new(|| {
-                serde_json::json!({
-                    "percent": speakervol::speaker_percent().unwrap_or(0).clamp(0, 100),
-                    "muted": speakervol::is_muted(),
-                    "ducked": speakervol::is_ducked(),
+                tokio::task::block_in_place(|| {
+                    serde_json::json!({
+                        "percent": speakervol::speaker_percent().unwrap_or(0).clamp(0, 100),
+                        "muted": speakervol::is_muted(),
+                        "ducked": speakervol::is_ducked(),
+                    })
                 })
             }),
             volume_set: Box::new(|percent, origin| {
@@ -792,6 +797,7 @@ async fn run(f: Flags, store: settings::Store) {
         }
     };
     let host = plugins::Host::new(f.data.clone(), hooks);
+    music.set_host(Arc::downgrade(&host));
     {
         let weak = Arc::downgrade(&host);
         speakervol::set_change_listener(move |percent, muted, origin| {

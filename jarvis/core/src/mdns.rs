@@ -274,7 +274,7 @@ pub struct MdnsResponder {
     started: AtomicBool,
     notify: Notify,
     services: RwLock<Vec<AdvertisedService>>,
-    network_listener: RwLock<Option<Box<dyn Fn(Value) + Send + Sync>>>,
+    network_listener: RwLock<Option<Arc<dyn Fn(Value) + Send + Sync>>>,
 }
 
 impl MdnsResponder {
@@ -319,7 +319,7 @@ impl MdnsResponder {
     }
 
     pub fn set_network_listener(&self, f: impl Fn(Value) + Send + Sync + 'static) {
-        *self.network_listener.write().unwrap() = Some(Box::new(f));
+        *self.network_listener.write().unwrap() = Some(Arc::new(f));
     }
 
     fn services_snapshot(&self) -> Vec<AdvertisedService> {
@@ -328,8 +328,12 @@ impl MdnsResponder {
 
     /// Опубликовать DNS-SD сервис в общем mDNS-ответчике (без второго сокета на 5353).
     pub fn advertise(&self, owner: &str, req: AdvertiseRequest) -> Result<Value, String> {
+        // DNS-имена не различают регистр: коллизию и повторную публикацию сверяем без учёта регистра.
+        let same = |s: &AdvertisedService, req: &AdvertiseRequest| {
+            s.req.service.eq_ignore_ascii_case(&req.service) && s.req.instance.eq_ignore_ascii_case(&req.instance)
+        };
         let mut services = self.services.write().unwrap();
-        if let Some(existing) = services.iter().find(|s| s.req.service == req.service && s.req.instance == req.instance) {
+        if let Some(existing) = services.iter().find(|s| same(s, &req)) {
             if existing.owner != owner {
                 return Err("сервис с таким instance уже опубликован другим плагином".into());
             }
@@ -337,7 +341,7 @@ impl MdnsResponder {
             if mine > 16 {
                 return Err("не больше 16 mDNS-сервисов на плагин".into());
             }
-            services.retain(|s| !(s.req.service == req.service && s.req.instance == req.instance));
+            services.retain(|s| !same(s, &req));
         } else {
             let mine = services.iter().filter(|s| s.owner == owner).count();
             if mine >= 16 {
@@ -362,14 +366,17 @@ impl MdnsResponder {
     pub fn withdraw(&self, owner: &str, service: &str, instance: &str) -> Result<Value, String> {
         validate_service(service)?;
         validate_instance(instance)?;
+        let same = |s: &AdvertisedService| {
+            s.req.service.eq_ignore_ascii_case(service) && s.req.instance.eq_ignore_ascii_case(instance)
+        };
         let mut services = self.services.write().unwrap();
-        if let Some(existing) = services.iter().find(|s| s.req.service == service && s.req.instance == instance)
+        if let Some(existing) = services.iter().find(|s| same(s))
             && existing.owner != owner
         {
             return Err("сервис с таким instance опубликован другим плагином".into());
         }
         let before = services.len();
-        services.retain(|s| !(s.owner == owner && s.req.service == service && s.req.instance == instance));
+        services.retain(|s| !(s.owner == owner && same(s)));
         let withdrawn = services.len() != before;
         drop(services);
         if withdrawn {
@@ -456,7 +463,8 @@ impl MdnsResponder {
             let port = self.panel_port();
             if last_net.as_ref() != Some(&net_info) {
                 last_net = Some(net_info.clone());
-                if let Some(cb) = self.network_listener.read().unwrap().as_ref() {
+                let cb = self.network_listener.read().unwrap().clone();
+                if let Some(cb) = cb {
                     cb(net_info.clone());
                 }
             }
@@ -2180,5 +2188,24 @@ mod tests {
         assert_ne!(flags & 0x0200, 0, "TC bit must be set when TXT/other RR omitted");
         let ancount = u16::from_be_bytes([ann[6], ann[7]]);
         assert!(ancount < 4 && ancount > 0, "ancount {ancount}");
+    }
+
+    #[test]
+    fn service_collision_and_withdraw_ignore_instance_case() {
+        let dir = std::env::temp_dir().join(format!("jarvis-mdns-case-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let mdns = MdnsResponder::new(store);
+        let req = AdvertiseRequest::parse(&json!({"service": "_airplay._tcp", "instance": "Living Room", "port": 7000})).unwrap();
+        assert!(mdns.advertise("a", req).is_ok());
+        let same = AdvertiseRequest::parse(&json!({"service": "_airplay._tcp", "instance": "living room", "port": 7001})).unwrap();
+        assert!(mdns.advertise("b", same.clone()).is_err());
+        assert!(mdns.withdraw("b", "_airplay._tcp", "LIVING ROOM").is_err());
+        // Тот же владелец обновляет запись без учёта регистра instance.
+        assert!(mdns.advertise("a", same).is_ok());
+        assert_eq!(mdns.advertised().len(), 1);
+        assert_eq!(mdns.withdraw("a", "_airplay._tcp", "LIVING ROOM").unwrap()["withdrawn"], true);
+        assert!(mdns.advertised().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
