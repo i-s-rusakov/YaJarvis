@@ -315,6 +315,8 @@ impl Host {
         params: Value,
     ) -> Result<Value, String> {
         let has = |p: &str| m.permissions.iter().any(|x| x == p);
+        // Официальный плагин youtube исторически имеет `provides: ["youtube"]`, а не `["music"]`.
+        let music = m.provides("music") || m.id == "youtube";
         match method {
             "plugins.list" if has("plugins") => Ok(json!(self.plugin_directory(&m.id))),
             "profiles.list" if has("profiles.read") => Ok(json!(self.profile_directory())),
@@ -332,13 +334,13 @@ impl Host {
             {
                 ring.ok_or("led.rgb requires a live plugin runtime")?.call(method, params)
             }
-            "music.pcm" if m.provides("music") && has("music.pcm") => {
+            "music.pcm" if music && has("music.pcm") => {
                 let slot = output_stream.ok_or("Канал music.pcm не инициализирован")?;
                 let mut stream = slot.lock().await;
                 crate::multiroom::PluginOutput::route(&mut stream, params).await
             }
             "music.state" | "music.play" | "music.related_end"
-                if m.provides("music") && has("music.pcm") =>
+                if music && has("music.pcm") =>
             {
                 (self.hooks.event)(m, method, params);
                 Ok(Value::Null)
@@ -860,6 +862,32 @@ mod tests {
             *seen.lock().unwrap(),
             vec![("note".into(), "Заметки".into(), "Алиса".into(), "Раунд 1".into())]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn official_youtube_id_needs_music_pcm_permission() {
+        let dir = std::env::temp_dir().join(format!("jarvis-bridge-youtube-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let hooks = super::super::Hooks {
+            event: Box::new(move |manifest, method, _| log.lock().unwrap().push(format!("{}:{method}", manifest.id))),
+            ..Default::default()
+        };
+        let host = Host::new(dir.clone(), hooks);
+        let mut m = Manifest { id: "youtube".into(), kind: "rust".into(), api: 2, provides: vec!["youtube".into()], ..Default::default() };
+        assert!(host.plugin_rpc(&m, "music.state", json!({"active": true})).await.is_err());
+        m.permissions.push("music.pcm".into());
+        assert!(host.plugin_rpc(&m, "music.state", json!({"active": true})).await.unwrap().is_null());
+        assert_eq!(*seen.lock().unwrap(), vec!["youtube:music.state".to_string()]);
+        // music.pcm проходит проверку прав и требует слот потока (без права — «недоступен»).
+        let err = host.plugin_rpc(&m, "music.pcm", json!({"first": true, "pcm": ""})).await.unwrap_err();
+        assert!(err.contains("Канал music.pcm"), "{err}");
+        let mut no_perm = m.clone();
+        no_perm.permissions.clear();
+        let err = host.plugin_rpc(&no_perm, "music.pcm", json!({"first": true, "pcm": ""})).await.unwrap_err();
+        assert!(err.contains("недоступен плагину"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

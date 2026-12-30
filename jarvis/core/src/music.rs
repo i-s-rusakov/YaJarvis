@@ -216,6 +216,8 @@ pub struct Music {
     playing_tx: tokio::sync::watch::Sender<bool>,
     active_tx: tokio::sync::watch::Sender<bool>,
     preferred: OnceLock<Box<dyn Fn() -> String + Send + Sync>>,
+    /// Ядро для снятия `source.preempt` при отмене/неудаче автовозобновления.
+    host: OnceLock<std::sync::Weak<Host>>,
 }
 
 #[derive(Default)]
@@ -245,6 +247,7 @@ impl Default for Music {
             playing_tx: tokio::sync::watch::channel(false).0,
             active_tx: tokio::sync::watch::channel(false).0,
             preferred: OnceLock::new(),
+            host: OnceLock::new(),
         }
     }
 }
@@ -771,13 +774,29 @@ impl Music {
         "Дальше ничего не стоит: очередь пуста.".into()
     }
 
+    /// Привязать ядро, чтобы отмена голосовой/звонковой паузы снимала `source.preempt`.
+    pub fn set_host(&self, host: std::sync::Weak<Host>) {
+        let _ = self.host.set(host);
+    }
+
+    fn clear_preempt_for(&self, provider: &str) {
+        if let Some(host) = self.host.get().and_then(std::sync::Weak::upgrade) {
+            host.source_end_preempt(provider, "voice");
+            host.source_end_preempt(provider, "call");
+        }
+    }
+
     pub fn cancel_voice_resume(&self) {
         self.bump_transport_seq();
     }
 
     fn bump_transport_seq(&self) -> u64 {
-        *self.voice_pause.lock().unwrap() = None;
-        self.transport_seq.fetch_add(1, Ordering::AcqRel) + 1
+        let token = self.voice_pause.lock().unwrap().take();
+        let seq = self.transport_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(tok) = token {
+            self.clear_preempt_for(&tok.provider);
+        }
+        seq
     }
 
     /// Поставить активный музыкальный плагин на паузу для голосового ответа и вернуть токен автовозобновления.
@@ -793,9 +812,14 @@ impl Music {
         // Independent processes may hold the PCM device. In-process streams use
         // the normal mixer and ducking, so never pause them for a conversation.
         // On Bluetooth the mixer is ours (bluetooth::mix).
-        if provider_id == "youtube" || !matches!(&target.runtime, crate::plugins::Runtime::Process(_))
-            || self.state.lock().unwrap().mixed
-        {
+        // Официальный youtube api:2 — такой же RPC-провайдер, как Process api:2;
+        // старый api:1 и встроенные/Lua остаются исключением.
+        let pausable = match &target.runtime {
+            crate::plugins::Runtime::Process(_) => true,
+            crate::plugins::Runtime::Official(official) => official.is_api2(),
+            _ => false,
+        };
+        if !pausable || self.state.lock().unwrap().mixed {
             return None;
         }
         // Внешний источник из реестра C-0 может не поддерживать паузу (capabilities).
@@ -846,6 +870,7 @@ impl Music {
     /// Возобновить музыку только по валидному токену голосовой паузы (если пользователь сам не менял состояние).
     pub async fn resume_if_voice_paused(&self, host: &Host, token: &VoicePauseToken) -> bool {
         if self.phone.playing() { return false; }
+        let provider = token.provider.clone();
         let valid = {
             let mut vp = self.voice_pause.lock().unwrap();
             if vp.as_ref() == Some(token) && self.transport_seq.load(Ordering::Acquire) == token.seq {
@@ -867,20 +892,24 @@ impl Music {
                 && !st.playing
                 && (token.track_id.is_empty() || track_id(&st.cur).is_empty() || track_id(&st.cur) == token.track_id)
         };
+        let clear = || {
+            host.source_end_preempt(&provider, "voice");
+            host.source_end_preempt(&provider, "call");
+        };
         if !can_resume {
+            clear();
             return false;
         }
         let Some(target) = host.music_provider(&token.provider) else {
+            clear();
             return false;
         };
         if self.transport_seq.compare_exchange(token.seq, token.seq.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire).is_err() {
+            clear();
             return false;
         }
         let resumed = self.call_resolved_inner(host, target, "resume", Value::Null, false, false).await.is_ok();
-        if resumed {
-            host.source_end_preempt(&token.provider, "voice");
-            host.source_end_preempt(&token.provider, "call");
-        }
+        clear();
         resumed
     }
 
@@ -1425,6 +1454,7 @@ impl Music {
                         *active = None;
                     }
                     drop(active);
+                    let mut cleared = None;
                     {
                         let mut vp = self.voice_pause.lock().unwrap();
                         if let Some(tok) = vp.as_ref()
@@ -1433,9 +1463,13 @@ impl Music {
                                 || st.playing
                                 || (!tok.track_id.is_empty() && !track_id(&st.cur).is_empty() && track_id(&st.cur) != tok.track_id))
                         {
+                            cleared = Some(tok.provider.clone());
                             *vp = None;
                             self.transport_seq.fetch_add(1, Ordering::AcqRel);
                         }
+                    }
+                    if let Some(provider) = cleared {
+                        self.clear_preempt_for(&provider);
                     }
                     if st.playing {
                         self.record_recent(provider_id, None, &st.cur);

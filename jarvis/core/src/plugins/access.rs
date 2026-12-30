@@ -93,6 +93,9 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "dialog.complete" => ("dialog.complete", Info, "Ответ с задержкой", "Может вернуться с результатом позже"),
         "journal.write" => ("journal.write", Warn, "Записи в ленту чата", "Может добавлять в чат веб-панели заметки со своим именем. Они не попадают в историю и память ассистента"),
         "music.pcm" => ("music.pcm", Info, "Звук колонки", "Играет через колонку"),
+        "system.volume" => ("system.volume", Info, "Громкость колонки", "Меняет громкость и режим без звука, видит текущий уровень"),
+        "system.source" => ("system.source", Info, "Внешние источники звука", "Сообщает колонке о своём источнике звука и уступает его звонку или голосу"),
+        "system.mdns" => ("system.mdns", Warn, "Видимость в домашней сети", "Публикует свой сервис в mDNS, чтобы его видели устройства в домашней сети"),
         _ => return None,
     })
 }
@@ -637,5 +640,15 @@ mod tests {
         assert_eq!(extra.access[0].level, Warn);
         let undeclared = scan(&old, &[("main.lua", b"local p = jarvis.profiles.list()")]);
         assert_eq!(ids(&undeclared.found), ["undeclared.profiles.read"]);
+    }
+
+    #[test]
+    fn system_api_permissions_have_descriptions() {
+        for right in ["system.volume", "system.source", "system.mdns", "network", "music.pcm"] {
+            let list = declared(&manifest("rust", &[right]));
+            let item = list.iter().find(|i| i.id == right).unwrap_or_else(|| panic!("нет описания для {right}"));
+            assert_ne!(item.title, "Неизвестное разрешение", "{right}");
+            assert!(!item.detail.is_empty(), "{right}");
+        }
     }
 }

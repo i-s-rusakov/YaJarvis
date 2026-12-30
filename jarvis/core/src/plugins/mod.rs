@@ -1112,8 +1112,10 @@ impl Runtime {
     }
     /// Событие системного API (`volume.changed`, `source.*`, `net.changed`) Rust-плагину `api: 2`.
     pub fn push_event(&self, method: &str, params: Value) {
-        if let Runtime::Process(n) = self {
-            n.push_event(method, params);
+        match self {
+            Runtime::Process(n) => n.push_event(method, params),
+            Runtime::Official(n) => n.push_event(method, params),
+            _ => {}
         }
     }
     pub fn status(&self) -> String {
@@ -1142,6 +1144,7 @@ impl Runtime {
     pub async fn uninstall(&self, api: i64) -> Result<(), String> {
         match self {
             Self::Process(n) if api >= 2 => n.request("uninstall", Value::Null, UNINSTALL_WAIT).await.map(|_| ()),
+            Self::Official(n) if api >= 2 => n.request("uninstall", Value::Null, UNINSTALL_WAIT).await.map(|_| ()),
             #[cfg(feature = "lua")]
             Self::Lua(n) => n.uninstall().await.map(|_| ()),
             _ => Ok(()),
