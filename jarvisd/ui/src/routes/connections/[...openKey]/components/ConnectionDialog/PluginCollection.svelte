@@ -266,7 +266,10 @@
 </script>
 
 {#snippet controlFor(sub, val, id, onSet)}
-  {#if isCollection(sub) && depth < 3}
+  {#if sub.readonly}
+    {@const text = val == null ? "" : typeof val === "boolean" ? (val ? "Да" : "Нет") : typeof val === "object" ? JSON.stringify(val) : String(val)}
+    <input {id} type="text" readonly disabled value={text} data-readonly="true" />
+  {:else if isCollection(sub) && depth < 3}
     <PluginCollection
       field={sub}
       value={Array.isArray(val) ? val : []}
