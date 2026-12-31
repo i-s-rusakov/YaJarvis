@@ -159,6 +159,9 @@ pub struct Setting {
     pub unit: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
+    /// Поле только для чтения: панель показывает значение без возможности правки.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub readonly: bool,
     #[serde(skip_serializing_if="Vec::is_empty", deserialize_with = "conditions")]
     pub visible_if: Vec<Condition>,
     #[serde(skip_serializing_if="Vec::is_empty")]
@@ -3505,4 +3508,33 @@ async fn conditional_section_is_atomic_and_retains_password_and_collection() {
     assert_eq!(saved["secret"],"synthetic-only");
     h.stop_all().await;
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn readonly_setting_roundtrips_and_is_omitted_when_false() {
+    let fields: Vec<Setting> = serde_json::from_value(json!([
+        {"key": "status", "label": "Статус", "type": "text", "readonly": true, "default": "ok"},
+        {"key": "editable", "type": "text", "readonly": false},
+        {"key": "implicit", "type": "text"},
+        {"key": "rows", "type": "table", "readonly": true, "default": [],
+            "fields": [{"key": "name", "type": "text", "readonly": true}]}
+    ])).unwrap();
+    assert!(fields[0].readonly);
+    assert!(!fields[1].readonly && !fields[2].readonly && fields[3].readonly);
+    assert!(fields[3].fields[0].readonly);
+    validate_settings(&fields, 0).unwrap();
+
+    let encoded = serde_json::to_value(&fields).unwrap();
+    assert_eq!(encoded[0]["readonly"], json!(true));
+    assert!(encoded[1].get("readonly").is_none());
+    assert!(encoded[2].get("readonly").is_none());
+    assert_eq!(encoded[3]["fields"][0]["readonly"], json!(true));
+
+    // Значение readonly-поля валидируется и нормализуется как обычное.
+    assert_eq!(validate_setting_value(&fields[0], &json!("ready"), 0).unwrap(), json!("ready"));
+    assert_eq!(validate_setting_value(&fields[3], &json!([]), 0).unwrap(), json!([]));
+    let mut values = Map::new();
+    values.insert("status".into(), json!("ready"));
+    values.insert("rows".into(), json!([]));
+    validate_candidate(&fields, &values).unwrap();
 }
