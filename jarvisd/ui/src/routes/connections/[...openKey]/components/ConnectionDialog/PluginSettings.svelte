@@ -149,16 +149,25 @@
   }
 
   function canReset(field) {
-    return field.default !== undefined && field.type !== "password" && !field.readonly;
+    return field.reset === true && field.type !== "password" && !field.readonly;
   }
 
-  function showReset(field) {
-    if (!canReset(field)) return false;
+  function isDefault(field) {
     const type = field.type;
     const current = settingValue(type, draft[field.key]);
     const target = settingValue(type, defaultValue(field));
-    if (isCollection(type)) return JSON.stringify(current) !== JSON.stringify(target);
-    return !Object.is(current, target);
+    if (isCollection(type)) return JSON.stringify(current) === JSON.stringify(target);
+    return Object.is(current, target);
+  }
+
+  function resetTitle(field) {
+    const base = "Сбросить на значение по умолчанию";
+    if (isCollection(field.type)) return base;
+    const raw = defaultValue(field);
+    if (typeof raw === "boolean") return `${base} (${raw ? "Да" : "Нет"})`;
+    if (typeof raw === "number" && Number.isFinite(raw)) return `${base} (${raw})`;
+    if (typeof raw === "string" && raw !== "") return `${base} (${raw})`;
+    return base;
   }
 
   function resetField(field) {
@@ -333,10 +342,11 @@
 {/snippet}
 
 {#snippet resetButton(field)}
-  {#if showReset(field)}
+  {#if canReset(field)}
     <button type="button" class="btn sm ghost pl-reset" data-reset={field.key}
-      title="Сбросить на значение по умолчанию"
-      aria-label="Сбросить на значение по умолчанию"
+      disabled={isDefault(field)}
+      title={resetTitle(field)}
+      aria-label={resetTitle(field)}
       onclick={() => resetField(field)}>↺</button>
   {/if}
 {/snippet}
@@ -361,7 +371,7 @@
               <label class="plg-check"><input {id} type="checkbox" data-k={field.key} data-type={field.type} bind:checked={draft[field.key]}>{field.label || field.key}{neededFor(field, draft) ? " *" : ""}</label>
               {@render resetButton(field)}
             </span>
-          {:else if showReset(field)}
+          {:else if canReset(field)}
             <label for={id}>{field.label || field.key}{neededFor(field, draft) ? " *" : ""}</label>
             <span class="ctl pl-ctl" class:pl-range={isRangeField(field)}>
               {@render fieldControl(field, id)}
@@ -385,7 +395,7 @@
     {#if field.readonly}
       {@render readonlyControl(field, id)}
     {:else if field.type === "bool"}
-      {#if showReset(field)}
+      {#if canReset(field)}
         <span class="ctl pl-ctl">
           <SettingSelect {id} label={field.label || field.key} value={!!draft[field.key]}
             onchange={(next) => { draft[field.key] = next; }} />
@@ -396,7 +406,7 @@
           onchange={(next) => { draft[field.key] = next; }} />
       {/if}
     {:else if isCollection(field.type)}
-      {#if showReset(field)}
+      {#if canReset(field)}
         <div class="pl-ctl pl-col-ctl">
           <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
             onchange={(next) => { draft[field.key] = next; }} />
@@ -406,7 +416,7 @@
         <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
           onchange={(next) => { draft[field.key] = next; }} />
       {/if}
-    {:else if showReset(field)}
+    {:else if canReset(field)}
       <span class="ctl pl-ctl" class:pl-range={isRangeField(field)}>
         {@render fieldControl(field, id)}
         {@render resetButton(field)}
@@ -432,7 +442,7 @@
     </div>
   {:else if field.type === "bool"}
     <div class="f">
-      {#if showReset(field)}
+      {#if canReset(field)}
         <div class="pl-ctl pl-bool">
           <label class="sw"><input type="checkbox" data-k={field.key} data-type={field.type} bind:checked={draft[field.key]}><span class="tr"></span>{@render label()}</label>
           {@render resetButton(field)}
@@ -445,7 +455,7 @@
   {:else if isCollection(field.type)}
     <div class="f wide">
       <label for={id}>{@render label()}</label>
-      {#if showReset(field)}
+      {#if canReset(field)}
         <div class="pl-ctl pl-col-ctl">
           <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
             onchange={(next) => { draft[field.key] = next; }} />
@@ -469,7 +479,7 @@
             {shown[field.key] ? "Скрыть" : "Показать"}
           </button>
         </div>
-      {:else if showReset(field)}
+      {:else if canReset(field)}
         <div class="pl-ctl" class:pl-range={isRangeField(field)}>
           {@render fieldControl(field, id)}
           {@render resetButton(field)}
@@ -711,6 +721,10 @@
     padding: 0;
     font-size: 15px;
     line-height: 1;
+  }
+  .pl-reset:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
   :global(#view.settings-list) .sec-b > .f > .pl-ctl.pl-range {
     width: var(--pref-ctl, 280px);

@@ -163,6 +163,9 @@ pub struct Setting {
     /// Поле только для чтения: панель показывает значение без возможности правки.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub readonly: bool,
+    /// Показать кнопку сброса к default (панель показывает её только при `reset: true`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset: bool,
     #[serde(skip_serializing_if="Vec::is_empty", deserialize_with = "conditions")]
     pub visible_if: Vec<Condition>,
     #[serde(skip_serializing_if="Vec::is_empty")]
@@ -3579,4 +3582,34 @@ fn readonly_setting_roundtrips_and_is_omitted_when_false() {
     values.insert("status".into(), json!("ready"));
     values.insert("rows".into(), json!([]));
     validate_candidate(&fields, &values).unwrap();
+}
+
+#[test]
+fn reset_setting_roundtrips_and_is_omitted_when_false() {
+    let fields: Vec<Setting> = serde_json::from_value(json!([
+        {"key": "port", "label": "HTTP-порт UPnP", "type": "number", "reset": true, "default": 49152},
+        {"key": "enabled", "type": "bool", "reset": false, "default": false},
+        {"key": "implicit", "type": "text"},
+        {"key": "rows", "type": "table", "reset": true, "default": [],
+            "fields": [
+                {"key": "name", "type": "text", "reset": true, "default": "x"},
+                {"key": "plain", "type": "text"}
+            ]}
+    ])).unwrap();
+    assert!(fields[0].reset);
+    assert!(!fields[1].reset && !fields[2].reset && fields[3].reset);
+    assert!(fields[3].fields[0].reset && !fields[3].fields[1].reset);
+    validate_settings(&fields, 0).unwrap();
+
+    let encoded = serde_json::to_value(&fields).unwrap();
+    assert_eq!(encoded[0]["reset"], json!(true));
+    assert!(encoded[1].get("reset").is_none());
+    assert!(encoded[2].get("reset").is_none());
+    assert_eq!(encoded[3]["reset"], json!(true));
+    assert_eq!(encoded[3]["fields"][0]["reset"], json!(true));
+    assert!(encoded[3]["fields"][1].get("reset").is_none());
+
+    // reset — только флаг UI: значение валидируется и нормализуется как обычное.
+    assert_eq!(validate_setting_value(&fields[0], &json!(49153), 0).unwrap(), json!(49153));
+    assert_eq!(validate_setting_value(&fields[3], &json!([]), 0).unwrap(), json!([]));
 }
