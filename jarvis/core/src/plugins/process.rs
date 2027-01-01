@@ -596,6 +596,23 @@ impl Process {
         link.as_ref().filter(|link| link.peer.running()).cloned()
     }
 
+    /// Событие системного API для Rust-плагина `api: 2` без ожидания ответа.
+    /// Доставка best-effort: при переполнении/ошибке событие теряется; состояние
+    /// можно перечитать через соответствующий `*.status`.
+    pub fn push_event(&self, method: &str, params: Value) {
+        if self.rpc.is_none() {
+            return;
+        }
+        if let Some((peer, _)) = self.peer() {
+            let method = method.to_owned();
+            self.runtime.spawn(async move {
+                if let Err(error) = peer.call(&method, params, Duration::from_secs(2)).await {
+                    log::debug!("плагины: событие {method} не доставлено: {}", super::clip(&error, 200));
+                }
+            });
+        }
+    }
+
     /// Без ожидания ответа: событие или настройки.
     fn notify(&self, method: &'static str, params: Value, timeout: Duration) {
         if self.rpc.is_some() {

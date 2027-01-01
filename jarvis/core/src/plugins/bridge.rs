@@ -439,6 +439,43 @@ impl Host {
     }
 }
 
+impl Host {
+    fn push_event_matching(
+        &self,
+        target: Option<&str>,
+        method: &str,
+        params: Value,
+        permissions: &[&str],
+    ) {
+        let runtimes: Vec<Runtime> = {
+            let g = self.inner.lock().unwrap();
+            g.plugins
+                .iter()
+                .filter(|(id, p)| {
+                    target.is_none_or(|t| t == id.as_str())
+                        && p.manifest.api == 2
+                        && permissions.iter().any(|perm| p.manifest.permissions.iter().any(|x| x == perm))
+                })
+                .filter_map(|(_, p)| p.rt.clone())
+                .filter(|rt| rt.running())
+                .collect()
+        };
+        for rt in runtimes {
+            rt.push_event(method, params.clone());
+        }
+    }
+
+    /// Событие системного API всем запущенным плагинам `api: 2` с нужным правом.
+    pub(crate) fn push_event(&self, method: &str, params: Value, permissions: &[&str]) {
+        self.push_event_matching(None, method, params, permissions);
+    }
+
+    /// Событие системного API конкретному плагину (например, владельцу источника).
+    pub(crate) fn push_event_to(&self, target: &str, method: &str, params: Value, permissions: &[&str]) {
+        self.push_event_matching(Some(target), method, params, permissions);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1151,6 +1151,12 @@ impl Runtime {
             Runtime::Builtin(_) | Runtime::Official(_) => {}
         }
     }
+    /// Событие системного API для Rust-плагина `api: 2` (без ожидания ответа).
+    pub fn push_event(&self, method: &str, params: Value) {
+        if let Runtime::Process(n) = self {
+            n.push_event(method, params);
+        }
+    }
     pub fn status(&self) -> String {
         match self {
             Runtime::Builtin(_) => "Встроен в ядро".into(),
