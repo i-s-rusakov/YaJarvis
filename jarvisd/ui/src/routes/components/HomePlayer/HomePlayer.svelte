@@ -1,5 +1,6 @@
 <script>
   import PlayerVolume from "#components/PlayerVolume.svelte";
+  import PluginVolume from "#components/PluginVolume.svelte";
   import CoverBackground from "#components/CoverBackground.svelte";
   import OutputPicker from "#components/OutputPicker.svelte";
   import { onMount } from "svelte";
@@ -160,6 +161,7 @@
   </form>
   <OutputPicker compact />
   <PlayerVolume {state} />
+  <PluginVolume compact />
 </section>
 
 <style>

@@ -1025,7 +1025,7 @@
     .hw-body > :global(.music-panel .np .np-form .cbtn.big) { width: 34px !important; height: 34px !important; }
     .hw-body > :global(.music-panel .np .controls),
     .hw-body > :global(.music-panel .np .controls .cbtn) { height: 36px !important; min-height: 0 !important; }
-    .hw-body > :global(.music-panel .np #np-vol .jelly) { height: 32px; }
+    .hw-body > :global(.music-panel .np .np-vol .jelly) { height: 32px; }
     .hw-body > :global(.music-panel .np .progress),
     .hw-body > :global(.music-panel .np .progress .jelly) { height: 24px !important; min-height: 0 !important; }
   }
@@ -1061,7 +1061,7 @@
     .hw-body > :global(.music-panel .np[data-cover="card"] .mu-top) { flex: 1; min-height: 0; grid-template-rows: minmax(0, 1fr) auto; gap: 10px !important; }
     /* Промежутки между строками одинаковые на вид: у ползунков сверху и снизу есть невидимые поля */
     .hw-body > :global(.music-panel .np[data-cover="card"]) { gap: 14px !important; padding: 16px !important; }
-    .hw-body > :global(.music-panel .np[data-cover="card"] :is(.progress, #np-vol)) { margin-block: -7px !important; }
+    .hw-body > :global(.music-panel .np[data-cover="card"] :is(.progress, .np-vol)) { margin-block: -7px !important; }
     .hw-body > :global(.music-panel .np[data-cover="card"] .np-form) { margin: 0 !important; }
     .hw-body > :global(.music-panel .np[data-cover="card"] .cover) {
       align-self: end; width: 100% !important; max-height: 100%; border-radius: clamp(14px, 5cqw, 22px) !important;

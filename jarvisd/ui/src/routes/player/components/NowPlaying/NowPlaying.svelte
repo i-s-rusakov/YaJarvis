@@ -2,6 +2,7 @@
   import CoverBackground from "#components/CoverBackground.svelte";
   import OutputPicker from "#components/OutputPicker.svelte";
   import PlayerVolume from "#components/PlayerVolume.svelte";
+  import PluginVolume from "#components/PluginVolume.svelte";
   import { onMount } from "svelte";
   import { icon, toast } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
@@ -306,7 +307,10 @@
         </button>
         {/if}
       </div>
-      <PlayerVolume {state} class={styles.volume} />
+      <div class={styles.volumeStack}>
+        <PlayerVolume {state} class={styles.volume} />
+        <PluginVolume />
+      </div>
     </div>
   </div>
 </section>

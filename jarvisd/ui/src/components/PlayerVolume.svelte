@@ -2,11 +2,11 @@
   import { onMount } from "svelte";
   import { icon, tip, toast } from "#helpers/core.js";
   import { speaker, savePlayerVolume } from "#state/panelState.js";
-  import { mountVolume } from "#state/player.js";
+  import { refreshVolume, setVolume, subscribeVolume } from "#state/player.js";
   import SettingRange from "./SettingRange.svelte";
+  import VolumeControl from "./VolumeControl.svelte";
 
   let { state: playback, class: className = "" } = $props();
-  let volume = $state();
   let level = $state(null);
   let saving = $state({ music: false, voice: false });
   let selected = $state("music");
@@ -24,7 +24,7 @@
     station: "Общая громкость Станции, как у кнопок «+» и «−». Может влиять и на музыку, и на голос.",
   };
 
-  onMount(() => mountVolume(volume, (value) => { level = value; }));
+  onMount(() => subscribeVolume((value) => { level = value; }));
 
   async function save(target, percent) {
     saving[target] = true;
@@ -38,7 +38,7 @@
   }
 </script>
 
-<div id="np-vol" class={className} class:channels class:hidden={level === null && !channels}>
+<div id="np-vol" class={["np-vol", className]} class:channels class:hidden={level === null && !channels}>
   {#if channels}
     <div class="picker">
       <select aria-label="Канал громкости" value={current} onchange={(e) => { selected = e.currentTarget.value; }}>
@@ -67,7 +67,15 @@
   {/if}
   <div class="channel" class:current={current === "station"} class:hidden={level === null} title="Громкость колонки">
     {#if channels}<span>Колонка {@html tip(hints.station)}</span>{:else}{@html icon("speaker")}{/if}
-    <div bind:this={volume}></div><b class="vol-big" id="vol-big" data-v={level ?? undefined}>{level ?? "–"}%</b>
+    <VolumeControl
+      bare
+      value={level}
+      label="Громкость колонки"
+      title="Громкость колонки"
+      valueId="vol-big"
+      onInput={(v) => { level = v; setVolume(v); }}
+      onChange={(v) => { level = v; setVolume(v); refreshVolume(); }}
+    />
   </div>
 </div>
 

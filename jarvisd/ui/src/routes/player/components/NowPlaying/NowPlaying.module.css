@@ -257,10 +257,18 @@
   gap: 6px;
 }
 
-.volume {
+.volumeStack {
   grid-area: volume;
   justify-self: end;
+  display: grid;
+  gap: 8px;
   width: min(100%, 210px);
+  min-width: 0;
+}
+
+.volume {
+  min-width: 0;
+  width: 100%;
 }
 
 .videoWrap {
@@ -425,11 +433,15 @@
     height: 15px;
   }
 
-  .volume {
+  .volumeStack {
     grid-area: volume;
     justify-self: end;
     width: 100%;
     max-width: 196px;
+  }
+
+  .volume {
+    width: 100%;
     grid-template-columns: 16px minmax(72px, 1fr) 34px;
     gap: 8px;
   }
@@ -455,7 +467,7 @@
     font-size: 16px;
   }
 
-  .card:is([data-state="idle"], [data-state="loading"]) .volume {
+  .card:is([data-state="idle"], [data-state="loading"]) .volumeStack {
     max-width: 196px;
   }
 }
@@ -475,7 +487,7 @@
     justify-self: start;
   }
 
-  .card:global(#plh):not([data-state="idle"]):not([data-state="loading"]) .volume {
+  .card:global(#plh):not([data-state="idle"]):not([data-state="loading"]) .volumeStack {
     max-width: 220px;
     min-width: 180px;
   }
@@ -595,7 +607,7 @@
   .card .bottom :global(#pl-next) { grid-column: 4; }
   .card .bottom :global(#pl-repeat) { grid-column: 5; }
 
-  .card .volume {
+  .card .volumeStack {
     grid-area: 3 / 1 / 4 / -1;
     width: 100%;
     max-width: none;
@@ -603,6 +615,10 @@
     gap: 8px;
     margin: 0;
     padding: 0 2px;
+  }
+
+  .card .volume {
+    width: 100%;
     grid-template-columns: 18px minmax(0, 1fr) 34px;
   }
 
@@ -681,9 +697,13 @@
     height: 18px;
   }
 
-  .card:is([data-state="idle"], [data-state="loading"]) .volume {
+  .card:is([data-state="idle"], [data-state="loading"]) .volumeStack {
     grid-area: 1 / 1;
     padding-right: 4px;
+  }
+
+  .card:is([data-state="idle"], [data-state="loading"]) .volume {
+    width: 100%;
     grid-template-columns: 18px minmax(0, 1fr) 34px;
   }
 }
