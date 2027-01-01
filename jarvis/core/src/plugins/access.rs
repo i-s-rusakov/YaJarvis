@@ -93,6 +93,7 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "dialog.complete" => ("dialog.complete", Info, "Ответ с задержкой", "Может вернуться с результатом позже"),
         "journal.write" => ("journal.write", Warn, "Записи в ленту чата", "Может добавлять в чат веб-панели заметки со своим именем. Они не попадают в историю и память ассистента"),
         "music.pcm" => ("music.pcm", Info, "Звук колонки", "Играет через колонку"),
+        "system.volume" => ("system.volume", Info, "Громкость колонки", "Меняет громкость и режим без звука, видит текущий уровень"),
         _ => return None,
     })
 }
@@ -625,6 +626,14 @@ mod tests {
             assert_eq!(ids(&scan(&old, &code).found), ["undeclared.speaker.volume.sync"]);
             assert!(scan(&new, &code).found.is_empty());
         }
+    }
+
+    #[test]
+    fn system_volume_permission_has_description() {
+        let list = declared(&manifest("rust", &["system.volume"]));
+        let item = list.iter().find(|i| i.id == "system.volume").expect("нет описания для system.volume");
+        assert_ne!(item.title, "Неизвестное разрешение");
+        assert!(!item.detail.is_empty());
     }
 
     #[test]

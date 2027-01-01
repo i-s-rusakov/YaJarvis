@@ -429,6 +429,9 @@ impl Host {
                 self.append_journal(m, text, label).map(|id| json!({"ok": true, "id": id}))
             }
             "network" if has("network") => Ok((self.hooks.network)(&m.id)),
+            "system.volume.get" if has(super::system::PERM_VOLUME) => Ok(self.system_volume_get()),
+            "system.volume.set" if has(super::system::PERM_VOLUME) => self.system_volume_set(m, &params),
+            "system.volume.mute" if has(super::system::PERM_VOLUME) => self.system_volume_mute(m, &params),
             "realtime.event" if m.provides("realtime") => {
                 crate::plugin_voice::on_event(&m.id, params);
                 Ok(Value::Null)

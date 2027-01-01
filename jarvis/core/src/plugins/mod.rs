@@ -19,6 +19,7 @@ mod process;
 mod llm_stream;
 mod ring;
 mod official;
+pub mod system;
 pub(crate) mod modules;
 #[cfg(feature = "native-plugins")]
 mod native_addon;
@@ -1000,6 +1001,12 @@ pub struct Hooks {
     pub profiles: Box<dyn Fn() -> Vec<Value> + Send + Sync>,
     pub ask: Box<dyn Fn(String, String, bool) -> BoxFut<Result<String, String>> + Send + Sync>,
     pub transcribe: Box<dyn Fn(String, String, Option<String>) -> BoxFut<Result<String, String>> + Send + Sync>,
+    /// Системный API для Rust-плагинов `api: 2`: громкость (каноническая, `speakervol`).
+    pub volume_get: Box<dyn Fn() -> Value + Send + Sync>,
+    /// Установить громкость 0..100, вернув применённый процент.
+    pub volume_set: Box<dyn Fn(i64, &str) -> Result<i64, String> + Send + Sync>,
+    /// Включить/выключить mute.
+    pub volume_mute: Box<dyn Fn(bool, &str) -> Result<(), String> + Send + Sync>,
 }
 
 impl Default for Hooks {
@@ -1025,6 +1032,9 @@ impl Default for Hooks {
             profiles: Box::new(Vec::new),
             ask: Box::new(|_, _, _| Box::pin(async { Err("Запросы к ассистенту недоступны".to_string()) })),
             transcribe: Box::new(|_, _, _| Box::pin(async { Err("Распознавание речи недоступно".to_string()) })),
+            volume_get: Box::new(|| json!({"percent": 0, "muted": false, "ducked": false})),
+            volume_set: Box::new(|_, _| Err("Громкость колонки недоступна".into())),
+            volume_mute: Box::new(|_, _| Err("Громкость колонки недоступна".into())),
         }
     }
 }
@@ -1370,6 +1380,8 @@ pub struct Host {
     yandex_accounts: Mutex<Option<Value>>,
     /// Плагин VPN запустился или остановился: адрес туннеля уже другой.
     pub(crate) vpn_changed: tokio::sync::Notify,
+    /// Системный API плагинов: состояние громкости/источников/сети.
+    pub(crate) system: Mutex<system::SystemState>,
 }
 
 /// Открытый потоковый HTTP-ответ TTS-плагина (PCM или WAV).
@@ -1451,6 +1463,7 @@ impl Host {
             tts_stream_plugins: Mutex::default(),
             yandex_accounts: Mutex::default(),
             vpn_changed: tokio::sync::Notify::new(),
+            system: Mutex::default(),
         });
         let _ = host.self_weak.set(Arc::downgrade(&host));
         host

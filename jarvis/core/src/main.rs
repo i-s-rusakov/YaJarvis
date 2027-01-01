@@ -734,6 +734,25 @@ async fn run(f: Flags, store: settings::Store) {
                     }
                 })
             },
+            volume_get: Box::new(|| {
+                tokio::task::block_in_place(|| {
+                    serde_json::json!({
+                        "percent": speakervol::speaker_percent().unwrap_or(0).clamp(0, 100),
+                        "muted": speakervol::is_muted(),
+                        "ducked": speakervol::is_ducked(),
+                    })
+                })
+            }),
+            volume_set: Box::new(|percent, origin| {
+                tokio::task::block_in_place(|| {
+                    speakervol::with_origin(origin, || speakervol::set_volume_percent(percent))
+                })
+            }),
+            volume_mute: Box::new(|muted, origin| {
+                tokio::task::block_in_place(|| {
+                    speakervol::with_origin(origin, || speakervol::set_mute(muted))
+                })
+            }),
             ..Default::default()
         }
     };
@@ -748,6 +767,12 @@ async fn run(f: Flags, store: settings::Store) {
             rt.spawn(async move {
                 host.emit_event(json!({"type": "speaker.volume", "ts": ts, "percent": percent, "max": percent >= 100}));
             });
+        });
+    }
+    {
+        let host_for_volume = host.clone();
+        speakervol::set_change_listener(move |percent, muted, origin| {
+            host_for_volume.publish_volume_changed(percent, muted, origin);
         });
     }
     {

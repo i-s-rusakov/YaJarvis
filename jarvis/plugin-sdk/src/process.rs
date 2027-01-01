@@ -157,6 +157,18 @@ impl HostLink {
             .await.map(|_| ())
     }
 
+    /// Системная громкость (право `system.volume`): `{percent, muted, ducked}`.
+    pub async fn volume_get(&self) -> Result<Value, String> {
+        self.call("system.volume.get", Value::Null, std::time::Duration::from_secs(3)).await
+    }
+    /// Выставить системную громкость 0..100 (право `system.volume`); `origin` — для эхо-подавления.
+    pub async fn volume_set(&self, percent: i64, origin: &str) -> Result<Value, String> {
+        self.call("system.volume.set", json!({"percent": percent, "origin": origin}), std::time::Duration::from_secs(8)).await
+    }
+    /// Переключить mute колонки (право `system.volume`).
+    pub async fn volume_mute(&self, muted: bool, origin: &str) -> Result<Value, String> {
+        self.call("system.volume.mute", json!({"muted": muted, "origin": origin}), std::time::Duration::from_secs(8)).await
+    }
     /// Событие Realtime-разговора (`provides: ["realtime"]`).
     pub async fn realtime_event(&self, id: &str, kind: &str, value: Value, last: bool) -> Result<(), String> {
         self.call("realtime.event", json!({"id": id, "kind": kind, "value": value, "final": last}), std::time::Duration::from_secs(5))
