@@ -175,6 +175,10 @@ pub(crate) fn group_output_active() -> bool {
         }
     })
 }
+/// Включена ли мультирум-группа/стереопара (для `system.source.status`).
+pub fn active() -> bool {
+    current().is_some()
+}
 
 pub fn follower_active() -> bool {
     current().is_some_and(|g| {

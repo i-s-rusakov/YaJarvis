@@ -98,6 +98,7 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "music.state" => ("music.state", Info, "Состояние плеера", "Узнаёт, играет ли музыка"),
         "audio.tap" => ("audio.tap", Danger, "Звук и микрофон колонки",
             "Получает звук воспроизведения, управляет плеером и выбирает выходы. Для внешнего микрофона нужно отдельное разрешение начинать диалог"),
+        "system.source" => ("system.source", Info, "Внешние источники звука", "Сообщает колонке о своём источнике звука и уступает его звонку или голосу"),
         _ => return None,
     })
 }
@@ -650,6 +651,14 @@ mod tests {
             assert_eq!(ids(&scan(&old, &code).found), ["undeclared.speaker.volume.sync"]);
             assert!(scan(&new, &code).found.is_empty());
         }
+    }
+
+    #[test]
+    fn system_source_permission_has_description() {
+        let list = declared(&manifest("rust", &["system.source"]));
+        let item = list.iter().find(|i| i.id == "system.source").expect("нет описания для system.source");
+        assert_ne!(item.title, "Неизвестное разрешение");
+        assert!(!item.detail.is_empty());
     }
 
     #[test]

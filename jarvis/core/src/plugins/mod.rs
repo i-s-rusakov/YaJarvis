@@ -15,11 +15,11 @@ pub mod coresvc;
 pub mod install;
 mod builtin;
 pub mod bridge;
-mod system;
 mod process;
 mod llm_stream;
 mod ring;
 mod official;
+pub mod system;
 pub(crate) mod modules;
 #[cfg(feature = "native-plugins")]
 mod native_addon;
@@ -1013,6 +1013,8 @@ pub struct Hooks {
     pub tap_media: Box<dyn Fn(&str) + Send + Sync>,
     pub system_volume: Box<dyn Fn(crate::speakervol::plugin::Request) -> Result<crate::speakervol::plugin::State, String> + Send + Sync>,
     pub share_volume: Box<dyn Fn(i64) + Send + Sync>,
+    /// Системный API для Rust-плагинов `api: 2`: статус системы и источникный реестр.
+    pub system_status: Box<dyn Fn() -> Value + Send + Sync>,
 }
 
 impl Default for Hooks {
@@ -1042,6 +1044,7 @@ impl Default for Hooks {
             tap_media: Box::new(|_| {}),
             system_volume: Box::new(|_| Err("Громкость колонки недоступна".into())),
             share_volume: Box::new(|_| {}),
+            system_status: Box::new(|| json!({"in_call": false, "dialog": false, "house_call": false, "multiroom_active": false, "timers_ringing": false, "alarm": false})),
         }
     }
 }
@@ -1382,6 +1385,8 @@ pub struct Host {
     yandex_accounts: Mutex<Option<Value>>,
     /// Плагин VPN запустился или остановился: адрес туннеля уже другой.
     pub(crate) vpn_changed: tokio::sync::Notify,
+    /// Системный API плагинов: реестр внешних источников.
+    pub(crate) source_state: Mutex<system::SystemState>,
 }
 
 /// Открытый потоковый HTTP-ответ TTS-плагина (PCM или WAV).
@@ -1452,6 +1457,7 @@ impl Host {
             data_dir,
             hooks,
             system: Default::default(),
+            source_state: Mutex::default(),
             inner: Mutex::default(),
             install_lock: tokio::sync::Mutex::new(()),
             waiting: Mutex::default(),
