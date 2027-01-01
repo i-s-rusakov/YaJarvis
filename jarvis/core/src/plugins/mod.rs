@@ -1015,6 +1015,11 @@ pub struct Hooks {
     pub system_volume: Box<dyn Fn(crate::speakervol::plugin::Request) -> Result<crate::speakervol::plugin::State, String> + Send + Sync>,
     pub share_volume: Box<dyn Fn(i64) + Send + Sync>,
     pub source_status: Box<dyn Fn() -> Value + Send + Sync>,
+    /// Системный API для Rust-плагинов `api: 2`: mDNS/DNS-SD и сеть.
+    pub mdns_advertise: Box<dyn Fn(&str, crate::mdns::AdvertiseRequest) -> Result<Value, String> + Send + Sync>,
+    pub mdns_withdraw: Box<dyn Fn(&str, &str, &str) -> Result<Value, String> + Send + Sync>,
+    pub mdns_clear: Box<dyn Fn(&str) + Send + Sync>,
+    pub net_status: Box<dyn Fn() -> Value + Send + Sync>,
 }
 
 impl Default for Hooks {
@@ -1045,6 +1050,10 @@ impl Default for Hooks {
             system_volume: Box::new(|_| Err("Громкость колонки недоступна".into())),
             share_volume: Box::new(|_| {}),
             source_status: Box::new(|| json!({})),
+            mdns_advertise: Box::new(|_, _| Err("mDNS недоступен".into())),
+            mdns_withdraw: Box::new(|_, _, _| Err("mDNS недоступен".into())),
+            mdns_clear: Box::new(|_| {}),
+            net_status: Box::new(|| json!({"iface": "wlan0", "ipv4": Value::Null, "subnet": Value::Null})),
         }
     }
 }
@@ -1386,6 +1395,8 @@ pub struct Host {
     yandex_accounts: Mutex<Option<Value>>,
     /// Плагин VPN запустился или остановился: адрес туннеля уже другой.
     pub(crate) vpn_changed: tokio::sync::Notify,
+    /// Системный API плагинов: состояние mDNS/сети.
+    pub(crate) net_state: Mutex<system::NetState>,
 }
 
 /// Открытый потоковый HTTP-ответ TTS-плагина (PCM или WAV).
@@ -1457,6 +1468,7 @@ impl Host {
             hooks,
             system: Default::default(),
             sources: Default::default(),
+            net_state: Mutex::default(),
             inner: Mutex::default(),
             install_lock: tokio::sync::Mutex::new(()),
             waiting: Mutex::default(),
