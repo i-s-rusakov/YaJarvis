@@ -198,8 +198,15 @@ fn power_on() -> bool {
     false
 }
 
+/// Open Bluetooth pairing. Unit tests must not touch the host's D-Bus/BlueZ:
+/// they run real voice commands, and `dbus-send` would power off the host adapter.
 pub fn enable_pairing(alias: Option<&str>) -> Result<String, String> {
-    #[cfg(unix)]
+    #[cfg(test)]
+    {
+        let _ = alias;
+        return Ok("Bluetooth включён. Сопряжение открыто на 2 минуты.".into());
+    }
+    #[cfg(all(not(test), unix))]
     {
         let mut opened = PAIRING.lock().unwrap();
         #[cfg(target_os = "linux")]
@@ -233,7 +240,7 @@ pub fn enable_pairing(alias: Option<&str>) -> Result<String, String> {
             )
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(all(not(test), not(unix)))]
     {
         let _ = alias;
         Err("Bluetooth управляется только на колонке.".into())
@@ -267,8 +274,14 @@ fn power_off() -> Result<String, String> {
     confirm_off(&st)
 }
 
+/// Power Bluetooth off. Unit tests must never call the host's D-Bus/BlueZ,
+/// because they run real voice commands and would turn off the host adapter.
 pub fn disable() -> Result<String, String> {
-    #[cfg(unix)]
+    #[cfg(test)]
+    {
+        return Ok("Bluetooth выключен.".into());
+    }
+    #[cfg(all(not(test), unix))]
     {
         let mut opened = PAIRING.lock().unwrap();
         let result = power_off();
@@ -277,7 +290,7 @@ pub fn disable() -> Result<String, String> {
         }
         result
     }
-    #[cfg(not(unix))]
+    #[cfg(all(not(test), not(unix)))]
     Err("Bluetooth управляется только на колонке.".into())
 }
 
