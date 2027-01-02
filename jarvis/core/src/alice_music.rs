@@ -342,12 +342,14 @@ impl AliceMusic {
     }
 }
 
-pub async fn lookup(id: &str) -> Option<Track> {
+pub async fn lookup(id: &str, allow_yandex: impl Fn() -> bool) -> Option<Track> {
     #[derive(Deserialize)]
     struct Response {
         result: Vec<Track>,
     }
-    if !track_id(id) {
+    // Проверка вызывается здесь, а не только до spawn: режим могли включить,
+    // пока задача ждала планировщик или `alice_started`.
+    if !allow_yandex() || !track_id(id) {
         return None;
     }
     let mut response = crate::net::direct()
@@ -394,6 +396,23 @@ mod tests {
         assert_eq!(music.main_log(r#"event=track_start, payload={"id":"unknown"}"#), (false, None));
         assert_eq!(music.main_log(r#"event=track_start, payload={"id":"42"}"#), (true, Some("42".into())));
         assert!(!music.radio_playing());
+    }
+
+    #[tokio::test]
+    async fn lookup_is_skipped_without_yandex_access() {
+        assert!(lookup("123:456", || false).await.is_none());
+        assert!(lookup("", || true).await.is_none());
+        assert!(lookup("not-a-track", || true).await.is_none());
+        let checked = std::cell::Cell::new(false);
+        assert!(
+            lookup("123:456", || {
+                checked.set(true);
+                false
+            })
+            .await
+            .is_none()
+        );
+        assert!(checked.get());
     }
 
     #[test]

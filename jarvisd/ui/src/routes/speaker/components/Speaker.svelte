@@ -360,10 +360,10 @@
   </section>
 {/snippet}
 
-{#snippet toggle(label, key, checked, onChange, hint = "")}
+{#snippet toggle(label, key, checked, onChange, hint = "", unavailable = false)}
   <div class="f">
     <label for={"speaker-" + key}>{label}</label>
-    <SettingSelect id={"speaker-" + key} {label} value={checked} disabled={pending.has(key)} onchange={onChange} />
+    <SettingSelect id={"speaker-" + key} {label} value={checked} disabled={unavailable || pending.has(key)} onchange={onChange} />
     {#if hint}<small>{hint}</small>{/if}
   </div>
 {/snippet}
@@ -612,7 +612,10 @@
   {/if}
   {@render toggle("Озвучивать ошибки Алисой", "voice_error_alice", settings.voice_error_alice !== false,
     (value) => saveToggle("voice_error_alice", value, "Алиса сообщит, если голосовой ИИ не ответит", "Голосовые уведомления об ошибках выключены"),
-    "Если голосовой движок недоступен, Алиса коротко назовёт причину. Ночью молчит.")}
+    settings.standalone_no_alice
+      ? "Недоступно в режиме без Алисы: Алиса отключена."
+      : "Если голосовой движок недоступен, Алиса коротко назовёт причину. Ночью молчит.",
+    !!settings.standalone_no_alice)}
   {@render toggle("Проверять имя перед ответом", "wake_check", !!settings.wake_check,
     (value) => saveToggle("wake_check", value, "Сначала проверяю имя, потом отвечаю", "Отклик сразу, как у Алисы"),
     "Меньше ложных срабатываний: если имя расслышано неуверенно, колонка молчит, пока не найдёт его в расшифровке. Для Gemini, OpenAI, Grok и ElevenLabs.")}

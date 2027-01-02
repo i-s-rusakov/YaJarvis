@@ -589,8 +589,16 @@ impl Weather {
     }
 
     pub fn pattern(self) -> Option<Arc<LedPattern>> {
-        load(&self.own_cache()).or_else(|| load(&self.alice_cache()))
+        pattern_from(&self.own_cache(), &self.alice_cache())
     }
+}
+
+fn pattern_from(own: &Path, alice: &Path) -> Option<Arc<LedPattern>> {
+    load(own).or_else(|| load(alice))
+}
+
+fn weather_download_allowed(standalone_no_alice: bool) -> bool {
+    !standalone_no_alice
 }
 
 /// Погода из ответа плагина: «Москва: сейчас +5 градусов, пасмурно, …» → (погода, температура).
@@ -627,18 +635,24 @@ fn temperature(text: &str) -> Option<i32> {
 }
 
 /// Докачать анимации погоды заранее, чтобы первый же ответ про погоду был красивым.
-pub async fn prefetch_weather() {
+pub async fn prefetch_weather(standalone_no_alice: bool) {
+    if !weather_download_allowed(standalone_no_alice) {
+        return;
+    }
     for w in Weather::ALL {
         if w.pattern().is_some() {
             continue;
         }
-        if let Err(e) = fetch_weather(w).await {
+        if let Err(e) = fetch_weather(w, standalone_no_alice).await {
             log::info!("подсветка: анимация погоды «{}» не скачалась: {e}", w.code());
         }
     }
 }
 
-pub async fn fetch_weather(w: Weather) -> Result<(), String> {
+pub async fn fetch_weather(w: Weather, standalone_no_alice: bool) -> Result<(), String> {
+    if !weather_download_allowed(standalone_no_alice) {
+        return Err("режим без Алисы: внешние анимации погоды отключены".into());
+    }
     let resp = crate::net::direct().get(w.url()).timeout(Duration::from_secs(20)).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
@@ -721,6 +735,31 @@ mod tests {
         assert!(super::ClockAnim::parse(&raw[..50]).is_none());
     }
     use super::*;
+
+    #[tokio::test]
+    async fn no_alice_weather_download_is_disabled() {
+        assert!(!weather_download_allowed(true));
+        assert!(weather_download_allowed(false));
+        let err = fetch_weather(Weather::Clear, true).await.unwrap_err();
+        assert!(err.contains("без Алисы"), "{err}");
+        prefetch_weather(true).await;
+    }
+
+    #[test]
+    fn weather_pattern_reads_only_local_caches() {
+        let dir = std::env::temp_dir().join(format!("jarvis-weather-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let own = dir.join("own.led");
+        let alice = dir.join("alice.led");
+        assert!(pattern_from(&own, &alice).is_none());
+        std::fs::write(&alice, "ff0000 20\n").unwrap();
+        assert!(pattern_from(&own, &alice).is_some());
+        std::fs::write(&own, "00ff00 20\n").unwrap();
+        let own_pattern = pattern_from(&own, &alice).unwrap();
+        let alice_pattern = load(&alice).unwrap();
+        assert_ne!(own_pattern.frames[0].leds, alice_pattern.frames[0].leds);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn weather_is_read_from_plugin_answer() {

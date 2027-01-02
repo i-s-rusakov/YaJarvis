@@ -1910,7 +1910,17 @@ def check(browser, width):
             click(".pref-back")
             page.locator(".preferences").wait_for()
         layout()
-    visit("/speaker#alarms")
+    # В режиме без Алисы озвучка ошибок Алисой недоступна и тоггл заблокирован.
+    fixture.settings["standalone_no_alice"] = True
+    page.goto(ORIGIN + "/speaker#wake")
+    page.reload()
+    layout()
+    expect(page.locator("#speaker-voice_error_alice")).to_be_disabled()
+    expect(page.locator('[data-section="wake"]')).to_contain_text("Недоступно в режиме без Алисы")
+    fixture.settings.pop("standalone_no_alice")
+    page.goto(ORIGIN + "/speaker#alarms")
+    page.reload()
+    layout()
     page.wait_for_url("**/#alarms")
     sheet = "dialog.schedule-sheet[open] "
     page.locator(sheet + "[data-list=alarm]").wait_for()

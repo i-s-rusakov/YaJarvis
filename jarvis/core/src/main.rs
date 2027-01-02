@@ -674,6 +674,10 @@ async fn run(f: Flags, store: settings::Store) {
                 let st = st.clone();
                 Box::new(move || info(&st))
             },
+            no_alice: {
+                let st = st.clone();
+                Box::new(move || st.no_alice())
+            },
             profiles: Box::new(move || {
                 st.with(|s| {
                     s.profiles
@@ -900,9 +904,10 @@ async fn run(f: Flags, store: settings::Store) {
     }
     if leds.music_available() {
         // анимации погоды для кольца — заранее, как у штатной прошивки
-        tokio::spawn(async {
+        let st = store.clone();
+        tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(40)).await;
-            led_scene::prefetch_weather().await;
+            led_scene::prefetch_weather(st.no_alice()).await;
         });
     }
     {

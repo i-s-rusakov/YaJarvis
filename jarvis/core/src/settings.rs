@@ -1152,7 +1152,7 @@ pub struct Settings {
     pub wake_reply_instant: bool,
     /// Чем откликаться: «voice» — фразой голосом модели из кеша, «alice» — звуком активации Алисы.
     pub wake_reply_sound: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub voice_error_alice: bool,
     pub wake_profile: String,
     /// Слово `wake_profile` уже назначено ассистенту (раньше оно срабатывало и без этого).
@@ -1413,7 +1413,7 @@ impl Default for Settings {
             wake_reply_enabled: true,
             wake_reply_instant: false,
             wake_reply_sound: "voice".into(),
-            voice_error_alice: true,
+            voice_error_alice: false,
             wake_profile: String::new(),
             wake_profile_bound: false,
             wake_profile_owner: String::new(),
@@ -1679,6 +1679,18 @@ impl Settings {
     /// Кольцо, громкость и смену трека показывает Алиса, когда она запущена.
     pub fn alice_draws(&self) -> bool {
         self.led.alice_animations && !self.standalone_no_alice
+    }
+
+    /// Единый источник истины режима без Алисы для runtime-гейтов ядра и плагинов.
+    /// Файл-маркер `no-alice` остаётся флагом запуска jarvisd.sh и может устареть
+    /// (например, после PUT /api/settings), поэтому гейты смотрят только на настройку.
+    pub fn no_alice_enabled(&self) -> bool {
+        self.standalone_no_alice
+    }
+
+    /// Озвучка ошибок голосом штатной Алисы: только при явном согласии и не в режиме без Алисы.
+    pub fn voice_error_alice_enabled(&self) -> bool {
+        self.voice_error_alice && !self.no_alice_enabled()
     }
 
     /// Подсветка активного ассистента с общим выключателем.
@@ -2091,6 +2103,11 @@ impl Store {
     /// Копия настроек.
     pub fn get(&self) -> Settings {
         self.inner.read().unwrap().clone()
+    }
+
+    /// Режим без Алисы из единственного источника истины — настройки.
+    pub fn no_alice(&self) -> bool {
+        self.with(|s| s.no_alice_enabled())
     }
 
     /// Прочитать часть настроек без копии всего (то, что нужно часто: каждый кадр микрофона).
@@ -2753,6 +2770,68 @@ mod tests {
         assert!(!s.alice_music_enabled());
         s.music_source.clear();
         assert!(s.alice_music_enabled());
+    }
+
+    #[test]
+    fn voice_error_alice_defaults_off_and_is_suppressed_in_no_alice() {
+        assert!(!Settings::default().voice_error_alice);
+        let old: Settings = serde_json::from_str(r#"{"volume":40}"#).unwrap();
+        assert!(!old.voice_error_alice);
+        assert!(!old.voice_error_alice_enabled());
+        let explicit: Settings = serde_json::from_str(r#"{"voice_error_alice":true}"#).unwrap();
+        assert!(explicit.voice_error_alice);
+        assert!(explicit.voice_error_alice_enabled());
+        let mut standalone = explicit.clone();
+        standalone.standalone_no_alice = true;
+        assert!(standalone.voice_error_alice);
+        assert!(!standalone.voice_error_alice_enabled());
+
+        let dir = std::env::temp_dir().join(format!("jarvis-voice-error-{}", rand_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let store = Store::open(&path).unwrap();
+        assert!(!store.get().voice_error_alice);
+        let v: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["voice_error_alice"], false);
+        store
+            .update(|s| {
+                s.voice_error_alice = true;
+                Ok::<(), io::Error>(())
+            })
+            .unwrap();
+        assert!(Store::open(&path).unwrap().get().voice_error_alice);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn no_alice_setting_is_source_of_truth_over_marker() {
+        let dir = std::env::temp_dir().join(format!("jarvis-no-alice-setting-{}", rand_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("no-alice");
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        assert!(!store.no_alice());
+        // Настройка включена без файла-маркера (например, PUT /api/settings).
+        store
+            .update(|s| {
+                s.standalone_no_alice = true;
+                Ok::<(), io::Error>(())
+            })
+            .unwrap();
+        assert!(!marker.exists());
+        assert!(store.no_alice());
+        assert!(store.get().no_alice_enabled());
+        // Устаревший маркер при выключенной настройке не включает режим без Алисы.
+        fs::write(&marker, b"").unwrap();
+        store
+            .update(|s| {
+                s.standalone_no_alice = false;
+                Ok::<(), io::Error>(())
+            })
+            .unwrap();
+        assert!(marker.exists());
+        assert!(!store.no_alice());
+        assert!(!store.get().no_alice_enabled());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Так поле записывала неофициальная сборка 0.11.8.6: с ошибкой здесь ядро не запустится.

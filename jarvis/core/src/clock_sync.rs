@@ -5,7 +5,8 @@
 use std::{io::{Read, Write}, net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket}, time::{Duration, SystemTime, UNIX_EPOCH}};
 
 const SERVERS: [&str; 2] = ["ntp.yantp.net:123", "pool.ntp.org:123"];
-const SITES: [&str; 3] = ["yandex.ru", "mail.ru", "www.gstatic.com"];
+// Нейтральные сайты для запасного источника даты: без сервисов Яндекса.
+const SITES: [&str; 2] = ["mail.ru", "www.gstatic.com"];
 /// Дата сайта точна до секунды, а чужой службе времени из-за мелочей не мешаем.
 const ROUGH: f64 = 2.0;
 /// Секунд между 1900 (NTP) и 1970 (Unix).
@@ -182,6 +183,18 @@ mod tests {
         assert_eq!(site_date(reply), Some(1_798_155_838.0));
         assert_eq!(site_date("HTTP/1.1 200 OK\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n"), None);
         assert_eq!(site_date("HTTP/1.1 200 OK\r\n\r\nDate: Thu, 24 Dec 2026 23:43:58 GMT"), None);
+    }
+
+    #[test]
+    fn fallback_sites_do_not_use_yandex() {
+        assert!(!SITES.is_empty());
+        for site in SITES {
+            let host = site.to_ascii_lowercase();
+            assert!(!host.contains("yandex"), "{site}");
+            assert!(host != "ya.ru" && !host.ends_with(".ya.ru"), "{site}");
+        }
+        assert!(SITES.contains(&"mail.ru"));
+        assert!(SITES.contains(&"www.gstatic.com"));
     }
 
     #[test]

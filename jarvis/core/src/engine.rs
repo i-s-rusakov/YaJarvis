@@ -5697,36 +5697,39 @@ impl Engine {
 
     /// Единый обработчик финального отказа реального голосового диалога (issue #34):
     /// короткий диагноз через штатный `START_VOCALIZE` Алисы без повторного вызова сломанного AI.
-    fn announce_voice_failure(self: &Arc<Self>, failure: crate::voice_error::VoiceFailure) {
+    fn announce_voice_failure(self: &Arc<Self>, failure: crate::voice_error::VoiceFailure) -> bool {
         if failure.expected {
-            return;
+            return false;
         }
         log::warn!("{}", failure.log_line());
         // Мигаем всегда: видно, что колонка услышала, даже когда фразу она уже говорила.
         self.leds.flash_error();
         if !self.should_announce_failure(&failure, Instant::now()) {
-            return;
+            return false;
         }
-        if !self.store.with(|s| s.voice_error_alice) {
-            return;
+        if !self.store.with(|s| s.voice_error_alice_enabled()) {
+            if self.store.with(|s| s.voice_error_alice) {
+                log::info!("диагностика голоса: режим без Алисы — озвучка Алисой отключена");
+            }
+            return false;
         }
         if self.store.is_night() {
             log::info!("диагностика голоса: ночной режим — короткий сигнал вместо речи Алисы");
             self.earcon(false);
-            return;
+            return false;
         }
         if self
             .error_speaking
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
             .is_err()
         {
-            return;
+            return false;
         }
         let tz = self.store.timezone();
         let phrase = failure.alice_phrase(&tz);
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         let engine = self.clone();
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("alice-diag".into())
             .stack_size(256 * 1024)
             .spawn(move || {
@@ -5738,7 +5741,10 @@ impl Engine {
                     }
                 }
                 let _guard = SpeakingGuard(&engine);
-                if engine.speech_epoch.load(Ordering::SeqCst) != epoch || engine.talking() {
+                if engine.speech_epoch.load(Ordering::SeqCst) != epoch
+                    || engine.talking()
+                    || !engine.store.with(|s| s.voice_error_alice_enabled())
+                {
                     return;
                 }
                 engine.leds.set_alice_active(Some(Instant::now() + Duration::from_secs(15)));
@@ -5752,6 +5758,11 @@ impl Engine {
                     }
                 }
             });
+        if spawned.is_err() {
+            self.error_speaking.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
     }
 
     /// Озвучить вопрос без записи на диск. Звук с микрофона начнём собирать после вопроса.
@@ -9026,15 +9037,20 @@ impl Engine {
     }
 
     /// Журнал maind: штатный споттер «Алиса» — Джарвис уступает.
-    fn watch_alice(self: &Arc<Self>) {
+    fn watch_alice(self: &Arc<Self>) -> bool {
+        if self.store.no_alice() {
+            return false;
+        }
         let w1 = Arc::downgrade(self);
         let w2 = Arc::downgrade(self);
+        let w_stop = Arc::downgrade(self);
         let last_jarvis_req = std::sync::Mutex::new(None::<Instant>);
         let last_volume = std::sync::Mutex::new(None::<i64>);
         self.leds.set_alice_timer(alice::last_display_timer());
-        alice::follow_logs(vec![
+        alice::follow_logs_until(vec![
             (alice::MAIND_LOG, Box::new(move |line| {
                 let Some(e) = w1.upgrade() else { return };
+                if e.store.no_alice() { return; }
                 if let Some(shown) = alice::display_timer(line) {
                     e.leds.set_alice_timer(shown);
                 }
@@ -9091,11 +9107,13 @@ impl Engine {
                 let (started, id) = e.music.alice.lock().unwrap().main_log(line);
                 if started || id.is_some() {
                     e.rt.clone().spawn(async move {
+                        // Режим могли включить после запуска потока и до этой задачи.
+                        if e.store.no_alice() { return; }
                         if started { e.music.alice_started(&e.host).await; }
-                        if let Some(id) = id
-                            && !e.music.alice.lock().unwrap().has_track(&id)
-                            && let Some(track) = crate::alice_music::lookup(&id).await
-                        {
+                        let Some(id) = id else { return };
+                        if e.music.alice.lock().unwrap().has_track(&id) { return; }
+                        let allow_yandex = || !e.store.no_alice();
+                        if let Some(track) = crate::alice_music::lookup(&id, allow_yandex).await {
                             e.music.alice.lock().unwrap().set_track(&id, track);
                         }
                     });
@@ -9103,10 +9121,12 @@ impl Engine {
             })),
             ("/data/quasar/daemons_logs/mediad.log", Box::new(move |line| {
                 let Some(e) = w2.upgrade() else { return };
+                if e.store.no_alice() { return; }
                 let started = e.music.alice.lock().unwrap().media_log(line);
                 if started { e.rt.block_on(e.music.alice_started(&e.host)); }
             })),
-        ]);
+        ], move || w_stop.upgrade().is_some_and(|e| !e.store.no_alice()));
+        true
     }
 }
 
@@ -9873,6 +9893,48 @@ mod tests {
         assert!(engine.should_announce_failure(&unset, t1 + std::time::Duration::from_secs(601)));
         f.expected = true;
         assert!(!engine.should_announce_failure(&f, t0 + std::time::Duration::from_secs(50)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn voice_error_announcement_skips_alice_in_standalone_no_alice_mode() {
+        let dir = std::env::temp_dir().join(format!("jarvis-voice-error-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        engine
+            .store
+            .update(|s| -> Result<(), std::io::Error> {
+                s.voice_error_alice = true;
+                s.standalone_no_alice = true;
+                Ok(())
+            })
+            .unwrap();
+        let failure = crate::voice_error::VoiceFailure {
+            provider: "gemini".into(),
+            stage: crate::voice_error::Stage::Connect,
+            kind: crate::voice_error::FailureKind::NetworkError,
+            retry_after_s: None,
+            reset_at: None,
+            key_count: 0,
+            models: vec![],
+            has_other_models: false,
+            detail: "test".into(),
+            action: "test".into(),
+            retryable: true,
+            expected: false,
+        };
+        assert!(!engine.announce_voice_failure(failure));
+        assert!(!engine.error_speaking.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn watch_alice_is_not_started_in_standalone_no_alice_mode() {
+        let dir = std::env::temp_dir().join(format!("jarvis-watch-alice-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        engine.store.update(|s| -> Result<(), std::io::Error> { s.standalone_no_alice = true; Ok(()) }).unwrap();
+        assert!(!engine.watch_alice());
         let _ = std::fs::remove_dir_all(dir);
     }
 

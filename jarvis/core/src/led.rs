@@ -4346,7 +4346,7 @@ pub fn clock_kind() -> Option<&'static str> {
 const WEATHER_NOTE: Duration = Duration::from_secs(6);
 
 /// Ответ про погоду (текст плагина погоды): анимация погоды на кольце и температура на дисплее.
-pub fn show_weather_text(text: &str) {
+pub fn show_weather_text(text: &str, standalone_no_alice: bool) {
     let Some((weather, temp)) = crate::led_scene::weather_from_text(text) else { return };
     let Some(inner) = GLOBAL.get().and_then(std::sync::Weak::upgrade) else { return };
     let mut st = inner.st.lock().unwrap();
@@ -4370,10 +4370,10 @@ pub fn show_weather_text(text: &str) {
     let show = pattern.as_ref().map_or(Duration::from_secs(6), |p| Duration::from_millis(p.total_ms).max(Duration::from_secs(4)));
     if let Some(ring) = pattern {
         st.ring_clip = Some(crate::led_scene::RingClip::new(crate::led_scene::ClipKind::Weather, ring, None, Duration::ZERO));
-    } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
+    } else if !standalone_no_alice && let Ok(rt) = tokio::runtime::Handle::try_current() {
         // анимации ещё нет — скачаем на следующий раз
         rt.spawn(async move {
-            if let Err(e) = crate::led_scene::fetch_weather(weather).await {
+            if let Err(e) = crate::led_scene::fetch_weather(weather, false).await {
                 log::info!("подсветка: анимация погоды «{}» не скачалась: {e}", weather.code());
             }
         });

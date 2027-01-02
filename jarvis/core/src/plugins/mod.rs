@@ -1030,6 +1030,8 @@ pub struct Hooks {
     pub profiles: Box<dyn Fn() -> Vec<Value> + Send + Sync>,
     pub ask: Box<dyn Fn(String, String, bool) -> BoxFut<Result<String, String>> + Send + Sync>,
     pub transcribe: Box<dyn Fn(String, String, Option<String>) -> BoxFut<Result<String, String>> + Send + Sync>,
+    /// Режим без Алисы по единому источнику истины (настройке ядра).
+    pub no_alice: Box<dyn Fn() -> bool + Send + Sync>,
     /// Подать кадр PCM (16 кГц моно s16le) с внешнего микрофона.
     pub feed_mic: Box<dyn Fn(Vec<i16>) + Send + Sync>,
     /// Управление воспроизведением с пульта аудиомоста.
@@ -1063,6 +1065,7 @@ impl Default for Hooks {
             profiles: Box::new(Vec::new),
             ask: Box::new(|_, _, _| Box::pin(async { Err("Запросы к ассистенту недоступны".to_string()) })),
             transcribe: Box::new(|_, _, _| Box::pin(async { Err("Распознавание речи недоступно".to_string()) })),
+            no_alice: Box::new(|| false),
             feed_mic: Box::new(|_| {}),
             tap_media: Box::new(|_| {}),
             mdns: None,
@@ -1508,6 +1511,11 @@ impl Host {
         });
         let _ = host.self_weak.set(Arc::downgrade(&host));
         host
+    }
+
+    /// Режим без Алисы для плагинов: настройка ядра, а не файл-маркер.
+    pub fn no_alice(&self) -> bool {
+        (self.hooks.no_alice)()
     }
 
     /// Lua-плагин выполняет запросы по одному. Пока он занят, отдаём прошлый список —
@@ -2660,7 +2668,7 @@ impl Host {
             match rt.command_outcome_state_with_speaker(request, speaker).await {
                 (CommandOutcome::Handled(a), state) => {
                     if id == "weather" {
-                        crate::led::show_weather_text(&a);
+                        crate::led::show_weather_text(&a, self.no_alice());
                     }
                     return (CommandOutcome::Handled(a), Some((id, state)));
                 }
@@ -3968,5 +3976,40 @@ async fn readonly_settings_cannot_be_overwritten_with_a_partial_save() {
     assert_eq!(host.settings("view")["active"],true);
     save(json!({"level":0})).unwrap();
     assert_eq!(host.settings("view")["level"],0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn plugin_weather_no_alice_uses_settings_not_stale_marker() {
+    let dir = std::env::temp_dir().join(format!("jarvis-plugin-no-alice-{}", crate::settings::rand_hex(6)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+    let hooks = Hooks {
+        no_alice: {
+            let store = store.clone();
+            Box::new(move || store.no_alice())
+        },
+        ..Default::default()
+    };
+    let host = Host::new(dir.clone(), hooks);
+    let marker = dir.join("no-alice");
+    store
+        .update(|s| {
+            s.standalone_no_alice = true;
+            Ok::<(), std::io::Error>(())
+        })
+        .unwrap();
+    assert!(!marker.exists());
+    assert!(host.no_alice());
+    std::fs::write(&marker, b"").unwrap();
+    store
+        .update(|s| {
+            s.standalone_no_alice = false;
+            Ok::<(), std::io::Error>(())
+        })
+        .unwrap();
+    assert!(marker.exists());
+    assert!(!host.no_alice());
+    assert!(!Host::new(dir.clone(), Hooks::default()).no_alice());
     std::fs::remove_dir_all(dir).unwrap();
 }

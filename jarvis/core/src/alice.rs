@@ -388,24 +388,40 @@ pub(crate) fn last_display_timer() -> bool {
 
 pub const MAIND_LOG: &str = "/data/quasar/daemons_logs/maind.log";
 
+type LogWatch = (&'static str, Box<dyn Fn(&str) + Send + 'static>);
+type LogAlive = Box<dyn Fn() -> bool + Send + 'static>;
+
 /// Читать новые строки журнала (переживает ротацию): каждая строка — в on_line. Общий поток.
+#[allow(dead_code)]
 pub fn follow_log(path: &'static str, on_line: impl Fn(&str) + Send + 'static) {
     follow_logs(vec![(path, Box::new(on_line))]);
 }
 
-pub fn follow_logs(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'static>)>) {
+#[allow(dead_code)]
+pub fn follow_logs(watches: Vec<LogWatch>) {
+    let _ = spawn_follow_logs(watches, None);
+}
+
+/// Читать журналы, пока `alive()` возвращает true (проверяется при ожидании и перед каждой строкой).
+pub fn follow_logs_until(watches: Vec<LogWatch>, alive: impl Fn() -> bool + Send + 'static) {
+    let _ = spawn_follow_logs(watches, Some(Box::new(alive)));
+}
+
+fn spawn_follow_logs(watches: Vec<LogWatch>, alive: Option<LogAlive>) -> Option<std::thread::JoinHandle<()>> {
     if watches.is_empty() {
-        return;
+        return None;
     }
-    std::thread::Builder::new()
-        .name("maind-log".into())
-        .stack_size(128 * 1024)
-        .spawn(move || follow_logs_loop(watches))
-        .expect("поток журнала maind");
+    Some(
+        std::thread::Builder::new()
+            .name("maind-log".into())
+            .stack_size(128 * 1024)
+            .spawn(move || follow_logs_loop(watches, alive))
+            .expect("поток журнала maind"),
+    )
 }
 
 #[cfg(target_os = "linux")]
-fn follow_logs_loop(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'static>)>) {
+fn follow_logs_loop(watches: Vec<LogWatch>, alive: Option<LogAlive>) {
     use std::ffi::CString;
     use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
@@ -445,7 +461,10 @@ fn follow_logs_loop(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'stati
         })
         .collect();
     let mut ev_buf = [0u8; 2048];
-    loop {
+    'outer: loop {
+        if alive.as_ref().is_some_and(|check| !check()) {
+            break;
+        }
         let mut need_poll_fallback = ifd < 0;
         for it in &mut items {
             if ifd >= 0 && it.dir_wd < 0
@@ -506,6 +525,9 @@ fn follow_logs_loop(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'stati
             }
             if let Some((_, rd)) = it.cur.as_mut() {
                 loop {
+                    if alive.as_ref().is_some_and(|check| !check()) {
+                        break 'outer;
+                    }
                     match rd.read_line(&mut it.part) {
                         Ok(0) | Err(_) => break,
                         Ok(_) if it.part.ends_with('\n') => {
@@ -521,7 +543,7 @@ fn follow_logs_loop(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'stati
             std::thread::sleep(Duration::from_millis(250));
             continue;
         }
-        let timeout_ms = if need_poll_fallback { 1000 } else { -1 };
+        let timeout_ms = if need_poll_fallback { 1000 } else if alive.is_some() { 250 } else { -1 };
         let mut pfd = libc::pollfd {
             fd: ifd,
             events: libc::POLLIN,
@@ -535,7 +557,7 @@ fn follow_logs_loop(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'stati
 }
 
 #[cfg(not(target_os = "linux"))]
-fn follow_logs_loop(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'static>)>) {
+fn follow_logs_loop(watches: Vec<LogWatch>, alive: Option<LogAlive>) {
     use std::io::{BufRead, BufReader, Seek, SeekFrom};
     struct Item {
         path: &'static str,
@@ -554,7 +576,10 @@ fn follow_logs_loop(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'stati
             part: String::new(),
         })
         .collect();
-    loop {
+    'outer: loop {
+        if alive.as_ref().is_some_and(|check| !check()) {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(250));
         for it in &mut items {
             let Ok(st) = std::fs::metadata(it.path) else { continue };
@@ -570,6 +595,9 @@ fn follow_logs_loop(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'stati
             }
             let (_, rd) = it.cur.as_mut().unwrap();
             loop {
+                if alive.as_ref().is_some_and(|check| !check()) {
+                    break 'outer;
+                }
                 match rd.read_line(&mut it.part) {
                     Ok(0) | Err(_) => break,
                     Ok(_) if it.part.ends_with('\n') => {
@@ -1073,5 +1101,43 @@ mod tests {
         let err = super::text_on(addr, "привет", false).unwrap_err();
         server.join().unwrap();
         assert!(err.contains("Алиса сбросила соединение"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn follow_logs_stops_when_cancelled_at_runtime() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("jarvis-follow-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("maind.log");
+        std::fs::write(&path, "old\n").unwrap();
+        let path: &'static str = Box::leak(path.to_string_lossy().into_owned().into_boxed_str());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (seen2, alive2) = (seen.clone(), alive.clone());
+        let handle = super::spawn_follow_logs(
+            vec![(path, Box::new(move |line| seen2.lock().unwrap().push(line.trim().to_string())))],
+            Some(Box::new(move || alive2.load(std::sync::atomic::Ordering::SeqCst))),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(f, "first").unwrap();
+            f.flush().unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !seen.lock().unwrap().iter().any(|line| line == "first") {
+            assert!(std::time::Instant::now() < deadline, "лог не прочитан");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(f, "second").unwrap();
+            f.flush().unwrap();
+        }
+        handle.join().unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec!["first".to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

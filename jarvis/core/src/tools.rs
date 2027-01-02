@@ -2041,7 +2041,7 @@ impl Tools {
             };
             if let Some(res) = result {
                 if name == "get_weather" {
-                    crate::led::show_weather_text(&res);
+                    crate::led::show_weather_text(&res, self.store.no_alice());
                 }
                 return res;
             }
