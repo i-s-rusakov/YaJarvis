@@ -1,5 +1,6 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
+  import Call from "./Call.svelte";
   import { ask } from "#helpers/ask.js";
   import { api, toast } from "#helpers/core.js";
   import { household } from "#state/house.js";
@@ -64,6 +65,7 @@
       {/if}
     </div>
   </section>
+  <Call />
   {#if $household.linked}
     <section class="sec">
       <div class="sec-h"><h2>Другие колонки</h2></div>

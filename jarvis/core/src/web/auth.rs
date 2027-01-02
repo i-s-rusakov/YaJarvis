@@ -204,21 +204,37 @@ pub async fn require(State(app): State<App>, req: Request, next: Next) -> Respon
     response
 }
 
-pub fn valid_bearer(app: &App, headers: &HeaderMap) -> bool {
-    let Some(raw) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    let Some(tok) = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")) else {
-        return false;
-    };
-    let tok = tok.trim();
-    if tok.is_empty() {
-        return false;
-    }
-    let want = app.store.with(|s| s.ha_bridge_token.clone());
+fn bearer_token<'a>(headers: &'a HeaderMap) -> Option<&'a str> {
+    let raw = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())?;
+    let tok = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+        .map(str::trim)?;
+    (!tok.is_empty()).then_some(tok)
+}
+
+fn same_token(want: &str, got: &str) -> bool {
     !want.is_empty()
-        && want.len() == tok.len()
-        && want.bytes().zip(tok.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+        && want.len() == got.len()
+        && want.bytes().zip(got.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+}
+
+pub fn valid_bearer(app: &App, headers: &HeaderMap) -> bool {
+    let Some(tok) = bearer_token(headers) else { return false };
+    let want = app.store.with(|s| s.ha_bridge_token.clone());
+    same_token(&want, tok)
+}
+
+/// Отдельный Bearer-токен для внешних клиентов звонков (`/api/calls/*`).
+pub fn valid_calls_bearer(app: &App, headers: &HeaderMap) -> bool {
+    let Some(tok) = bearer_token(headers) else { return false };
+    let want = app.store.with(|s| s.calls_token.clone());
+    same_token(&want, tok)
+}
+
+/// Проверка сессии панели без знания TLS-контекста (для calls WS/HTTP handlers).
+pub fn logged_in_any(app: &App, headers: &HeaderMap) -> bool {
+    logged_in(app, headers, false) || logged_in(app, headers, true)
 }
 
 pub async fn require_ha_bridge(State(app): State<App>, req: Request, next: Next) -> Response {

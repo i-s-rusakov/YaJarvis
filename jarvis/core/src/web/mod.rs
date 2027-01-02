@@ -10,6 +10,7 @@
 
 mod ambilight;
 pub(crate) mod auth;
+pub(crate) mod calls;
 pub(crate) mod backup;
 pub(crate) mod sale_prep;
 mod chatgpt;
@@ -92,6 +93,7 @@ pub struct Web {
     pub(crate) ha_announce_lock: Arc<tokio::sync::Mutex<()>>,
     wake_update:Arc<tokio::sync::Mutex<()>>,
     pub(crate) sale_prep_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) calls: calls::CallServer,
     sessions: auth::Sessions,
     fails: Mutex<HashMap<IpAddr, auth::Fail>>,
     reset_at: Mutex<Option<Instant>>,
@@ -129,6 +131,7 @@ impl Web {
             ha_announce_lock: Arc::default(),
             wake_update: Arc::default(),
             sale_prep_lock,
+            calls: calls::CallServer::new(),
             sessions,
             started: Instant::now(), fails: Mutex::default(), reset_at: Mutex::default(),
         })
@@ -475,6 +478,14 @@ pub fn router(app: App) -> Router {
         .route("/api/ha/phrases/{id}/generate", post(ha_bridge::phrases_generate))
         .route("/api/ha/phrases/{id}/play", post(ha_bridge::phrases_play))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::require_ha_bridge));
+    // Звонки пускают и сессию панели, и отдельный Bearer calls_token, поэтому у них своя проверка.
+    let calls = Router::new()
+        .route("/api/calls", post(calls::create))
+        .route("/api/calls/current", get(calls::current))
+        .route("/api/calls/token", post(calls::rotate_token).delete(calls::clear_token))
+        .route("/api/calls/{id}/accept", post(calls::accept))
+        .route("/api/calls/{id}/end", post(calls::end))
+        .route("/api/calls/{id}/ws", get(calls::ws));
     Router::new()
         .route("/healthz", get(|State(app): State<App>| async move {
             Json(json!({
@@ -492,6 +503,7 @@ pub fn router(app: App) -> Router {
         .route("/api/panel/themes/{id}/bg", get(panel::theme_bg))
         .route("/api/panel/fonts/{id}/{file}", get(fonts::font_file))
         .merge(ha_bridge)
+        .merge(calls)
         .merge(api)
         .route("/api/{*rest}", any(not_ported))
         .fallback(get(ui::serve))
@@ -517,6 +529,34 @@ pub(crate) fn local_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Хост из заголовка Host, пригодный для подстановки в CSP connect-src.
+/// Допускаем только имя/IPv4/IPv6 с портом, чтобы заголовок не мог добавить
+/// другие директивы CSP.
+fn csp_host(raw: &str) -> Option<String> {
+    let host = raw.trim().to_ascii_lowercase();
+    if host.is_empty() || host.len() > 255 {
+        return None;
+    }
+    if host
+        .bytes()
+        .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')))
+    {
+        return None;
+    }
+    Some(host)
+}
+
+/// connect-src для CSP: `'self'` плюс WebSocket строго на тот же хост для ws:// и wss://.
+/// Часть браузеров не сопоставляет `'self'` с WebSocket-схемами, поэтому одного
+/// `'self'` для звонка по HTTP/SSH-туннелю (ws://localhost:18080) недостаточно;
+/// при этом не открываем произвольные хосты (в отличие от голого `ws:`/`wss:`).
+fn csp_connect_src(host: Option<&str>) -> String {
+    match host.and_then(csp_host) {
+        Some(host) => format!("'self' ws://{host} wss://{host}"),
+        None => "'self'".to_string(),
+    }
+}
+
 /// Общие правила для всех запросов.
 async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
     let (lan_only, https_only) = app.store.with(|s| (s.lan_only, s.https_only));
@@ -524,6 +564,11 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr
         return (StatusCode::FORBIDDEN, "Доступ только из домашней сети").into_response();
     }
     let https = tls::is_https(&req);
+    let csp_connect = csp_connect_src(
+        req.headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok()),
+    );
     if https_only && !https && !(req.method() == Method::GET && req.uri().path() == "/healthz") {
         if req.method() == Method::GET && !req.uri().path().starts_with("/api/") {
             let pq = req.uri().path_and_query().map(|v| v.as_str()).unwrap_or("/");
@@ -533,8 +578,15 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr
         }
         return reply(StatusCode::UPGRADE_REQUIRED, json!({"error": "Включён режим только HTTPS. Откройте панель по https://"}));
     }
-    let has_bearer = req.uri().path().starts_with("/api/ha/") && auth::valid_bearer(&app, req.headers());
-    if req.method() != Method::GET && !has_bearer && req.headers().get("x-jarvis").is_none_or(|v| v != "1") {
+    let path = req.uri().path();
+    let calls_attempt = path.starts_with("/api/calls") && req.headers().contains_key(header::AUTHORIZATION);
+    let calls_bearer_ok = path.starts_with("/api/calls") && auth::valid_calls_bearer(&app, req.headers());
+    // Неверный Bearer без входа пропускаем к обработчику (он вернёт 401), но при живой
+    // сессии всё равно требуем X-Jarvis, чтобы чужой заголовок не обходил CSRF-защиту.
+    let no_csrf_needed = (path.starts_with("/api/ha/") && auth::valid_bearer(&app, req.headers()))
+        || calls_bearer_ok
+        || (calls_attempt && !auth::logged_in_any(&app, req.headers()));
+    if req.method() != Method::GET && !no_csrf_needed && req.headers().get("x-jarvis").is_none_or(|v| v != "1") {
         return (StatusCode::FORBIDDEN, "нужен заголовок X-Jarvis").into_response();
     }
     let mut resp = next.run(req).await;
@@ -543,7 +595,10 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr
         h.insert(k, HeaderValue::from_static(v));
     };
     // Шрифты Google Fonts браузер берёт сам: колонка хранит только название.
-    set(h, "content-security-policy", "default-src 'self'; img-src 'self' data: https:; media-src 'self' blob:; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self'; frame-src https://www.youtube-nocookie.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    let csp = format!("default-src 'self'; img-src 'self' data: https:; media-src 'self' blob:; connect-src {csp_connect}; worker-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self'; frame-src https://www.youtube-nocookie.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    if let Ok(value) = HeaderValue::from_str(&csp) {
+        h.insert("content-security-policy", value);
+    }
     set(h, "x-frame-options", "DENY");
     set(h, "x-content-type-options", "nosniff");
     set(h, "referrer-policy", "no-referrer");

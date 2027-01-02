@@ -3,6 +3,11 @@
 use super::*;
 mod library;
 mod voice;
+use crate::call::{
+    ACCEPT, CONFIRM, CONNECTED, Call, CallAudio, END, LIVE, Line, RING, RINGBACK, RINGTONE, WAIT,
+    busy, call, call_voice, chime,
+};
+pub use crate::call::{call_button, in_call, on_call};
 use crate::fastcmd::norm_text;
 use std::collections::BTreeMap;
 use tokio::net::UdpSocket;
@@ -84,6 +89,25 @@ fn home() -> Option<Home> {
 }
 fn app() -> Option<App> {
     NET.lock().unwrap().as_ref()?.app.upgrade()
+}
+#[cfg(test)]
+pub(crate) fn test_reset_network() {
+    *NET.lock().unwrap() = None;
+}
+#[cfg(test)]
+pub(crate) fn test_network_ready() -> bool {
+    NET.lock().unwrap().is_some()
+}
+
+/// Слот звонка освобождён (в том числе для API-звонка): снять подсветку вызова.
+pub(crate) fn call_slot_released() {
+    if let Some(app) = crate::call::call_app().or_else(app)
+        && !app.timers.is_ringing()
+        && !app.engine.talking()
+        && app.engine.leds.phase() == crate::led::Mode::Alarm
+    {
+        app.engine.leds.set(crate::led::Mode::Off);
+    }
 }
 pub(super) fn address(id: &str) -> Option<Ipv4Addr> {
     NET.lock().unwrap().as_ref()?.peers.get(id).map(|p| p.ip)
@@ -379,6 +403,9 @@ fn set_wake_arb(app: &App, enabled: bool) -> ResultMsg<()> {
 }
 
 pub fn start(app: &App) {
+    // Звонковый тракт (голосовой ответ/снятие LED) не должен зависеть от того,
+    // удалось ли прочитать/сохранить home.json: регистрируем приложение сразу.
+    crate::call::register_app(app);
     let path = app.data_dir.join(HOME_FILE);
     let h = match std::fs::read(path) {
         Ok(b) => match serde_json::from_slice::<Home>(&b) {
@@ -1043,127 +1070,6 @@ async fn request(p: &Peer, req: Request, pcm: &[u8]) -> ResultMsg<String> {
     .unwrap_or_else(|| Err(LOST.into()))
 }
 
-const RING: u8 = 0;
-const WAIT: u8 = 1;
-const ACCEPT: u8 = 2;
-const LIVE: u8 = 3;
-const END: u8 = 4;
-const CONFIRM: u8 = 5;
-struct Call {
-    name: String,
-    phase: std::sync::atomic::AtomicU8,
-    announcing: AtomicBool,
-    listening: AtomicBool,
-}
-static CALL: Mutex<Option<Arc<Call>>> = Mutex::new(None);
-fn call() -> Option<Arc<Call>> {
-    CALL.lock().unwrap().clone()
-}
-pub fn in_call() -> bool {
-    call().is_some()
-}
-pub fn on_call() -> bool {
-    call().is_some_and(|c| c.phase.load(Acquire) == LIVE)
-}
-pub fn call_button() -> bool {
-    let Some(c) = call() else { return false };
-    match c.phase.compare_exchange(RING, ACCEPT, AcqRel, Acquire) {
-        Ok(_) | Err(ACCEPT | CONFIRM) => {}
-        Err(_) => c.phase.store(END, Release),
-    }
-    true
-}
-struct Line(Arc<Call>);
-impl Line {
-    fn take(name: &str, phase: u8) -> Option<Self> {
-        let mut slot = CALL.lock().unwrap();
-        if slot.is_some() {
-            return None;
-        }
-        let c = Arc::new(Call {
-            name: name.into(),
-            phase: phase.into(),
-            announcing: false.into(),
-            listening: false.into(),
-        });
-        *slot = Some(c.clone());
-        Some(Self(c))
-    }
-    fn phase(&self) -> u8 {
-        self.0.phase.load(Acquire)
-    }
-}
-impl Drop for Line {
-    fn drop(&mut self) {
-        self.0.phase.store(END, Release);
-        *CALL.lock().unwrap() = None;
-        if let Some(app) = app()
-            && !app.timers.is_ringing()
-            && !app.engine.talking()
-            && app.engine.leds.phase() == crate::led::Mode::Alarm
-        {
-            app.engine.leds.set(crate::led::Mode::Off);
-        }
-    }
-}
-fn busy(app: &App) -> bool {
-    app.engine.talking()
-        || app.timers.is_ringing()
-        || app.engine.music_playing()
-        || receiving()
-        || app.engine.player.playing()
-        || app.store.with(|s| s.dnd())
-}
-fn signal_pcm(tones: &[(f32, usize)]) -> Vec<i16> {
-    let mut pcm = Vec::new();
-    for &(hz, ms) in tones {
-        let n = ms * 16;
-        for i in 0..n {
-            let fade = (i.min(n - 1 - i) as f32 / 160.).min(1.);
-            let wave = (std::f32::consts::TAU * hz * i as f32 / 16000.).sin();
-            pcm.push((fade * wave * 5100.) as i16);
-        }
-    }
-    pcm
-}
-const CONNECTED: &[(f32, usize)] = &[(660., 75), (0., 30), (990., 115)];
-const RINGBACK: &[(f32, usize)] = &[(425., 620)];
-const RINGTONE: &[(f32, usize)] = &[(740., 135), (988., 165), (0., 90), (740., 135), (988., 165)];
-
-async fn chime(app: &App, line: &Line, tones: &'static [(f32, usize)]) {
-    let app = app.clone();
-    let phase = line.phase();
-    let c = line.0.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        let e = &app.engine;
-        if e.talking()
-            || e.player.playing()
-            || e.timers.is_ringing()
-            || c.phase.load(Acquire) != phase
-        {
-            return;
-        }
-        if e.player.start(16000).is_err() {
-            return;
-        }
-        let pcm = signal_pcm(tones);
-        for b in pcm.chunks(320) {
-            if e.timers.is_ringing() {
-                return;
-            }
-            if c.phase.load(Acquire) != phase || e.talking() {
-                e.player.interrupt_now();
-                return;
-            }
-            if e.player.write(b).is_err() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(19));
-        }
-        e.player.finish(Duration::from_millis(700));
-    })
-    .await;
-}
 fn call_wake(app: &App) -> String {
     if !app.store.wake_enabled() || app.engine.mic.is_muted() {
         return String::new();
@@ -1221,8 +1127,14 @@ fn call_decision(phase: u8, text: &str, wake: &str) -> Option<u8> {
 
 // Run only on an ordinary wake-word event. Never open a turn just because
 // a remote peer called, or while our own spoken invitation contains the word.
+/// Приложение и активный звонок для голосового ответа; fallback не зависит от `NET`.
+pub(crate) fn answer_target() -> Option<(App, Arc<Call>)> {
+    let app = crate::call::call_app().or_else(app)?;
+    Some((app, call()?))
+}
+
 pub fn wake_answer(wake: &str, tail: Vec<i16>) {
-    let (Some(app), Some(c)) = (app(), call()) else {
+    let Some((app, c)) = answer_target() else {
         return;
     };
     let phase = c.phase.load(Acquire);
@@ -1482,79 +1394,6 @@ async fn dial(app: App, p: Peer, line: Line) -> io::Result<()> {
         }
     }
     Ok(())
-}
-struct CallAudio(App, u64);
-impl Drop for CallAudio {
-    fn drop(&mut self) {
-        let e = &self.0.engine;
-        e.mic.unsubscribe(self.1);
-        if !e.timers.is_ringing() {
-            e.player.interrupt_now();
-            e.leds.set(crate::led::Mode::Off);
-        }
-    }
-}
-/// Голос в звонок: как в живом разговоре с ассистентом — эхо динамика (голос собеседника)
-/// вычитается AEC3 по референсу плеера, фон убирает шумодав, затем речь подтягивается
-/// к ровной громкости. Работает в своём потоке, чтобы не тормозить сеть.
-fn call_voice(app: App, mic: std::sync::mpsc::Receiver<crate::audio::Frame>) -> std::sync::mpsc::Receiver<Vec<i16>> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(24);
-    let spawned = std::thread::Builder::new()
-        .name("call-voice".into())
-        .stack_size(256 * 1024)
-        .spawn(move || {
-            let e = &app.engine;
-            let mut vp = jarvis_dsp::echo::VoiceProcessor::new();
-            let mut agc = jarvis_dsp::agc::Agc::new();
-            let mut render = Vec::with_capacity(1024);
-            let mut clean = Vec::with_capacity(320);
-            let mut out = Vec::with_capacity(320);
-            let mut last_gen = 0;
-            let mut stats = (0u32, 0.0f32, 0.0f32);
-            // старый хвост референса (сигналы вызова) к звонку не относится
-            let _ = e.player.take_render(&mut render);
-            loop {
-                let frame = match mic.recv_timeout(Duration::from_millis(300)) {
-                    Ok(f) => f,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if tx.try_send(Vec::new()).is_err_and(|e| matches!(e, std::sync::mpsc::TrySendError::Disconnected(_))) {
-                            break;
-                        }
-                        continue;
-                    }
-                    Err(_) => break,
-                };
-                let (generation, playing) = e.player.take_render(&mut render);
-                if generation != last_gen {
-                    vp.reset_playback();
-                    last_gen = generation;
-                }
-                if !render.is_empty() {
-                    vp.feed_render(&render);
-                }
-                let st = vp.process_capture(&frame, &mut clean, playing);
-                agc.process(&clean, &mut out);
-                stats.0 += 1;
-                stats.1 += st.erle_db;
-                stats.2 += agc.gain();
-                match tx.try_send(std::mem::take(&mut out)) {
-                    Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
-                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
-                }
-            }
-            if stats.0 > 0 {
-                let n = stats.0 as f32;
-                log::info!(
-                    "Колонки: звонок — эхоподавление ERLE ~{:.1} дБ, усиление речи ~{:.1} дБ",
-                    stats.1 / n,
-                    20.0 * (stats.2 / n).max(1.0).log10()
-                );
-            }
-        });
-    if let Err(err) = spawned {
-        log::warn!("Колонки: обработка голоса звонка не запустилась: {err}");
-    }
-    rx
 }
 async fn duplex(app: App, mut link: Link, line: Line) -> io::Result<()> {
     // Allow a short spoken confirmation of a voice-initiated call to finish.
@@ -3524,6 +3363,7 @@ async fn run_command(text: &str, raw: &str, aloud: bool) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::call::signal_pcm;
     use super::*;
     #[tokio::test]
     async fn note_falls_back_only_before_playback() {

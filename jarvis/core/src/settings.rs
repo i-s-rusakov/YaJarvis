@@ -1071,6 +1071,12 @@ pub struct Settings {
     pub ha_categories: HaCategories,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ha_bridge_token: String,
+    /// Bearer-токен внешних клиентов звонков (`/api/calls/*`); пусто — выключен.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub calls_token: String,
+    /// Автоматически принимать API-звонок без подтверждения на колонке. По умолчанию выключено.
+    #[serde(default)]
+    pub calls_auto_accept: bool,
     pub ha_sound_target: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nd")]
     pub ha_phrases: Vec<HaPhrase>,
@@ -1356,6 +1362,8 @@ impl Default for Settings {
             home_assistant: Value::Object(Map::new()),
             ha_categories: HaCategories::default(),
             ha_bridge_token: String::new(),
+            calls_token: String::new(),
+            calls_auto_accept: false,
             ha_sound_target: String::new(),
             ha_phrases: vec![],
             password_hash: String::new(),

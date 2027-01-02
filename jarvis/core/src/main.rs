@@ -8,6 +8,7 @@ mod alice_music;
 mod phrasespot;
 mod launchpatch;
 mod audio;
+mod call;
 mod bio;
 mod bluetooth;
 mod chat_mode;

@@ -58,8 +58,16 @@ class Fixture:
             security=[dict(id="adb", title="ADB", hint="Отладка по сети: прошивка и восстановление колонки.", open=True, managed=True), dict(id="ssh", title="SSH", hint="Терминал колонки для диагностики.", open=False, managed=True)],
         )
         state["sys"] = dict(temp_c=58, mem_total_mb=471, mem_avail_mb=306, disk_total_mb=1463, disk_free_mb=1277, wifi_dbm=-42)
+        state["calls"] = dict(auto_accept=False, token_set=False, token_tail="",
+                              current=dict(active=False))
+        self.settings.setdefault("calls_auto_accept", False)
         self.older_turns = []
         self.group = dict(mode="off")
+        self.calls_current = dict(active=False)
+        self.csp = ("default-src 'self'; img-src 'self' data: https:; media-src 'self' blob:; "
+                    "connect-src 'self' ws://panel.test wss://panel.test; worker-src 'self'; "
+                    "style-src 'self'; script-src 'self'; frame-src https://www.youtube-nocookie.com; "
+                    "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         self.posts = []
         self.timer_changes = []
         self.volume_changes = []
@@ -160,6 +168,7 @@ class Fixture:
             "/api/train/wake/diagnostics":dict(music=2,reply=3,peaks=[],base=4),
             "/api/bluetooth": dict(powered=False, supported=True, name="Midi"),
             "/api/speaker/house":dict(name="Миди", linked=True, audio=dict(mode="off"), peers=[dict(id="mini", name="Маша", online=True)]),
+            "/api/calls/current": self.calls_current,
             "/api/speaker/room": dict(eq=[0, -3, 0, 0, 0]),
             "/api/speaker/group": self.group, "/api/speaker/volume": dict(percent=65, volume=7),
             "/api/music/search": dict(items=[dict(track, ID="999", kind="playlist")]),
@@ -215,7 +224,8 @@ class Fixture:
             file = (PANEL / path.lstrip("/")).resolve()
             if not file.is_relative_to(PANEL) or not file.is_file():
                 file = PANEL / "index.html"
-            return route.fulfill(path=file, content_type=MIME.get(file.suffix, "application/octet-stream"))
+            return route.fulfill(path=file, content_type=MIME.get(file.suffix, "application/octet-stream"),
+                                 headers={"content-security-policy": self.csp})
         if path.startswith("/api/sounds/"):
             assert req.headers["x-jarvis"] == "1"
             catalog = self.routes["/api/sounds"]
@@ -333,6 +343,44 @@ class Fixture:
                     next(i for i in items if i["kind"] == "alarm").update(body)
         if req.method == "PUT" and path == "/api/settings":
             self.settings.update(req.post_data_json)
+        if path == "/api/calls" and req.method == "POST":
+            assert req.headers.get("x-jarvis") == "1"
+            self.posts.append(path)
+            auto = bool(self.settings.get("calls_auto_accept"))
+            state = "live" if auto else "ringing"
+            remaining = 600 if auto else 30
+            self.calls_current.clear()
+            self.calls_current.update(active=True, id="call1", state=state, caller="Браузер",
+                                      started_at=1767000000, elapsed_s=0, remaining_s=remaining)
+            self.routes["/api/state"]["calls"]["current"] = dict(self.calls_current)
+            return route.fulfill(status=201, json=dict(id="call1", state=state,
+                ws_url="/api/calls/call1/ws", expires_in=remaining, auto_accept=auto))
+        if path == "/api/calls/call1/accept" and req.method == "POST":
+            assert req.headers.get("x-jarvis") == "1"
+            self.posts.append(path)
+            if not self.calls_current.get("active"):
+                return route.fulfill(status=404, json={"error": "Звонок не найден или завершён"})
+            if self.calls_current.get("state") != "ringing":
+                return route.fulfill(status=409, json={"error": "Нет входящего звонка: он уже принят или завершён"})
+            self.calls_current.update(state="live", remaining_s=600, elapsed_s=0)
+            return route.fulfill(json=dict(ok=True, id="call1", state="live"))
+        if path == "/api/calls/call1/end" and req.method == "POST":
+            assert req.headers.get("x-jarvis") == "1"
+            self.posts.append(path)
+            if not self.calls_current.get("active"):
+                return route.fulfill(status=404, json={"error": "Звонок не найден или завершён"})
+            self.calls_current.clear()
+            self.calls_current.update(active=False)
+            return route.fulfill(json=dict(ok=True, id="call1", state="ended"))
+        if path == "/api/calls/token" and req.method in {"POST", "DELETE"}:
+            assert req.headers.get("x-jarvis") == "1"
+            self.posts.append(path)
+            calls = self.routes["/api/state"]["calls"]
+            if req.method == "POST":
+                calls.update(token_set=True, token_tail="задан, …cdef")
+                return route.fulfill(json=dict(ok=True, token="test-call-token-value", tail="задан, …cdef"))
+            calls.update(token_set=False, token_tail="")
+            return route.fulfill(json=dict(ok=True))
         if req.method == "POST":
             self.posts.append(path)
             if path.startswith("/api/plugins/") and path.endswith("/settings"):
@@ -364,7 +412,8 @@ class Fixture:
                     if msg["invite"] != "192.168.10.2/" + "0" * 32:
                         return route.fulfill(status=400, json={"error": "Код не совпадает"})
                     self.group.update(mode=mode, host="192.168.10.2", peers=1, receiving=True)
-        return route.fulfill(json=self.routes.get(path, {}))
+        return route.fulfill(json=self.routes.get(path, {}),
+                             headers={"content-security-policy": self.csp})
 
 
 def check_wifi_manager(browser, width):
@@ -1542,6 +1591,83 @@ def check(browser, width):
     page.set_default_timeout(5000)
     page.set_default_navigation_timeout(20000)
     page.route("**/*", fixture.intercept)
+    page.add_init_script("""
+      window.__micCalls = 0;
+      window.__outPcm = 0;
+      window.__workletUrl = "";
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: {
+          getUserMedia: async () => {
+            window.__micCalls++;
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            const ctx = new Ctx();
+            const dest = ctx.createMediaStreamDestination();
+            window.__callMicCtx = ctx;
+            return dest.stream;
+          },
+        },
+      });
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC && !AC.prototype.__callsPatched) {
+        Object.defineProperty(AC.prototype, "__callsPatched", {value: true});
+        try {
+          Object.defineProperty(AC.prototype, "audioWorklet", {
+            configurable: true,
+            get() {
+              if (!this.__fakeWorklet) {
+                this.__fakeWorklet = { addModule: async (url) => { window.__workletUrl = url; } };
+              }
+              return this.__fakeWorklet;
+            },
+          });
+        } catch (error) { /* защищённый контекст — настоящий AudioWorklet */ }
+        const origConnect = AudioNode.prototype.connect;
+        AudioNode.prototype.connect = function(dest, ...rest) {
+          if (dest && dest.__fakeWorkletNode) return dest;
+          return origConnect.call(this, dest, ...rest);
+        };
+        class FakeWorkletNode {
+          constructor(ctx, name) {
+            this.name = name;
+            this.__fakeWorkletNode = true;
+            this.port = {
+              onmessage: null,
+              postMessage: () => { if (name === "call-output") window.__outPcm++; },
+            };
+            if (name === "call-input") {
+              this._timer = setInterval(() => {
+                if (!this.port.onmessage) return;
+                const pcm = new Int16Array(320);
+                for (let i = 0; i < pcm.length; i++) pcm[i] = (i % 20) * 50;
+                this.port.onmessage({ data: pcm.buffer });
+              }, 20);
+            }
+          }
+          connect() {}
+          disconnect() { if (this._timer) { clearInterval(this._timer); this._timer = 0; } }
+        }
+        window.AudioWorkletNode = FakeWorkletNode;
+      }
+    """)
+    ws_state = dict(sockets=[], messages=[], frames=[], fail=False)
+
+    def call_ws(ws):
+        ws_state["sockets"].append(ws)
+        ws_state["messages"].append(("open", ws.url))
+        if ws_state["fail"]:
+            ws.close(code=1011, reason="test failure")
+            return
+        ws.send(json.dumps(dict(type="state", id="call1", state="ringing")))
+
+        def on_message(message):
+            if isinstance(message, (bytes, bytearray)):
+                ws_state["frames"].append(bytes(message))
+            else:
+                ws_state["messages"].append(("text", message))
+        ws.on_message(on_message)
+
+    page.route_web_socket("**/api/calls/*/ws", call_ws)
     page.on("pageerror", lambda e: errors.append(str(e)))
 
     def layout():
@@ -1963,6 +2089,84 @@ def check(browser, width):
             page.get_by_label("Текст",exact=True).fill("Иди кушать")
             click('button:text-is("Передать")')
             assert "/api/speaker/house" in fixture.posts
+            # Звонок «колонка–браузер»: микрофон только по клику, звонок, приём, mute, завершение.
+            page.locator("#call-title").wait_for()
+            csp = page.evaluate("() => fetch('/api/state').then(r => r.headers.get('content-security-policy'))")
+            assert "connect-src 'self' ws://panel.test wss://panel.test" in csp, csp
+            assert not re.search(r"(^|[;\s])(ws|wss):(\s|;|$)", csp), csp
+            expect(page.locator("#call-secure-note")).to_contain_text("SSH-туннель")
+            assert page.evaluate("window.__micCalls") == 0
+            click("#call-button")
+            expect(page.locator("#call-status")).to_contain_text("Вызов колонке")
+            assert "/api/calls" in fixture.posts
+            assert page.evaluate("window.__micCalls") == 1
+            page.wait_for_function("() => true")
+            assert ws_state["sockets"], "call websocket was not opened"
+            assert ws_state["messages"][0] == ("open", "ws://panel.test/api/calls/call1/ws"), ws_state["messages"]
+            with page.expect_request(lambda r: r.url.endswith("/api/calls/call1/accept") and r.method == "POST"):
+                click("#call-accept")
+            expect(page.locator("#call-status")).to_contain_text("Разговор идёт")
+            page.locator("#call-hangup").wait_for()
+            assert page.evaluate("window.__workletUrl") == "/call-worklet.js"
+            page.wait_for_timeout(160)
+            assert ws_state["frames"], "browser did not send PCM frames"
+            assert all(len(frame) == 640 for frame in ws_state["frames"]), ws_state["frames"][:2]
+            ws_state["sockets"][0].send(bytes([0, 1]) * 320)
+            page.wait_for_function("() => window.__outPcm > 0")
+            mute = page.locator("#call-mute")
+            assert mute.get_attribute("aria-pressed") == "false"
+            click("#call-mute")
+            assert page.locator("#call-mute").get_attribute("aria-pressed") == "true"
+            page.locator("#call-ptt-mode").check()
+            page.locator("#call-talk").wait_for()
+            with page.expect_request(lambda r: r.url.endswith("/api/calls/call1/end") and r.method == "POST"):
+                click("#call-hangup")
+            page.locator("#call-button").wait_for()
+            expect(page.locator("#call-status")).to_have_count(0)
+            # Токен внешних сервисов: маскируется, создаётся и удаляется.
+            with page.expect_request(lambda r: r.url.endswith("/api/calls/token") and r.method == "POST"):
+                click("#call-token-create")
+            expect(page.locator("#call-token-value")).to_have_text("test-call-token-value")
+            with page.expect_request(lambda r: r.url.endswith("/api/calls/token") and r.method == "DELETE"):
+                click("#call-token-clear")
+            page.locator("#call-token-create").wait_for()
+            assert fixture.routes["/api/state"]["calls"]["token_set"] is False
+            # Обрыв WS в ringing: после 3 реконнектов клиент завершает серверный звонок.
+            ws_state["fail"] = True
+            with page.expect_request(lambda r: r.url.endswith("/api/calls/call1/end") and r.method == "POST",
+                                     timeout=8000):
+                click("#call-button")
+            page.locator("#call-button").wait_for()
+            expect(page.locator("#call-error")).to_contain_text("Соединение с колонкой закрыто")
+            page.wait_for_timeout(100)
+            assert fixture.calls_current.get("active") is False, fixture.calls_current
+            ws_state["fail"] = False
+            # Автоприём — настройка колонки (по умолчанию выключена).
+            with page.expect_request(lambda r: r.url.endswith("/api/settings") and r.method == "PUT") as auto_req:
+                page.locator("#call-auto-accept").click(force=True)
+            assert auto_req.value.post_data_json == {"calls_auto_accept": True}
+            # При автоприёме сервер сразу возвращает live — кнопки «Принять» нет.
+            with page.expect_request(lambda r: r.url.endswith("/api/calls") and r.method == "POST"):
+                click("#call-button")
+            expect(page.locator("#call-status")).to_contain_text("Разговор идёт")
+            assert not page.locator("#call-accept").count()
+            with page.expect_request(lambda r: r.url.endswith("/api/calls/call1/end") and r.method == "POST"):
+                click("#call-hangup")
+            page.locator("#call-button").wait_for()
+            with page.expect_request(lambda r: r.url.endswith("/api/settings") and r.method == "PUT") as auto_req:
+                page.locator("#call-auto-accept").click(force=True)
+            assert auto_req.value.post_data_json == {"calls_auto_accept": False}
+            # Отказ в доступе к микрофону — понятная ошибка, звонок не создаётся.
+            posts_before = fixture.posts.count("/api/calls")
+            page.evaluate("""() => {
+              Object.defineProperty(navigator, "mediaDevices", {configurable: true, value: {
+                getUserMedia: async () => { const e = new Error("denied"); e.name = "NotAllowedError"; throw e; }
+              }});
+            }""")
+            click("#call-button")
+            expect(page.locator("#call-error")).to_contain_text("Доступ к микрофону запрещён")
+            assert fixture.posts.count("/api/calls") == posts_before
+            page.locator("#call-button").wait_for()
         if mobile:
             click(".pref-back")
             page.locator(".preferences").wait_for()

@@ -87,6 +87,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "alice_duck_db",
         "stop_pauses_music",
         "lan_only",
+        "calls_auto_accept",
         "home_via",
         "home_use",
         "speaker_room",
@@ -139,7 +140,12 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         if v.is_null() {
             return Err(invalid(format!("Пустое значение: {k}")));
         }
-        if k == "dns_servers" {
+        if k == "calls_auto_accept" {
+            let on = v
+                .as_bool()
+                .ok_or_else(|| invalid("calls_auto_accept должен быть true/false"))?;
+            out[k] = on.into();
+        } else if k == "dns_servers" {
             let text = v
                 .as_str()
                 .ok_or_else(|| invalid("DNS-серверы должны быть строкой"))?;
