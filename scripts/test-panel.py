@@ -63,6 +63,32 @@ class Fixture:
         self.posts = []
         self.timer_changes = []
         self.volume_changes = []
+        self.update_requests = []
+        self.update_installs = []
+        self.version_requests = []
+        self.update = dict(
+            version="0.11.8", repo="newfpv/YaJarvis", default_repo="newfpv/YaJarvis",
+            check=False, auto=False, auto_official=False,
+            asset="jarvisd-armhf", stats=False, latest=None, notes=None, available=False,
+            previous=True, checked=None, busy="", error="",
+        )
+        self.update_versions = dict(
+            repo="newfpv/YaJarvis", default_repo="newfpv/YaJarvis", current="0.11.8",
+            versions=[
+                dict(version="0.12.0", tag="v0.12.0", notes="# 0.12.0\n\n- SHA-256 и core-info\n- Список версий",
+                     published_at="2026-12-28T10:00:00Z", prerelease=False, compatible=True,
+                     has_companions=dict(vqe_tap=True, jarvis_vqe=True, jarvis_bio=True, jarvisd_sh=True)),
+                dict(version="0.11.8", tag="v0.11.8", notes="Текущая версия", published_at="2026-12-20T10:00:00Z",
+                     prerelease=False, compatible=True,
+                     has_companions=dict(vqe_tap=True, jarvis_vqe=True, jarvis_bio=True, jarvisd_sh=True)),
+                dict(version="0.11.7", tag="v0.11.7", notes="Предыдущая сборка", published_at="2026-12-10T10:00:00Z",
+                     prerelease=False, compatible=True,
+                     has_companions=dict(vqe_tap=True, jarvis_vqe=True, jarvis_bio=True, jarvisd_sh=True)),
+                dict(version="0.11.6-rc1", tag="v0.11.6-rc1", notes="Без сборки", published_at="2026-12-01T10:00:00Z",
+                     prerelease=True, compatible=False, reason="Нет сборки под эту архитектуру и модули",
+                     has_companions=dict(vqe_tap=False, jarvis_vqe=False, jarvis_bio=False, jarvisd_sh=True)),
+            ],
+        )
         track = dict(Title="Слишком длинное название для телефона " * 4,
                      Author="Очень длинное имя исполнителя " * 4, ID="123456", Duration=235)
         source = "yandex-music"
@@ -147,6 +173,8 @@ class Fixture:
             "/api/console/input": dict(ok=True),
             "/api/console/resize": dict(ok=True),
             "/api/console/close": dict(ok=True),
+            "/api/update": self.update,
+            "/api/update/versions": self.update_versions,
             "/api/panel/themes": dict(active="default", revision=1, overrides={}, themes=[
                 dict(id="default", name="Стандартная", description="Стандартная тёмная тема панели YaJarvis.", scheme="dark", builtin=True, vars={}),
                 dict(id="light", name="Светлая", description="Светлая панель.", scheme="light", builtin=True, vars={}),
@@ -241,6 +269,35 @@ class Fixture:
             ))
         if path == "/api/onboarded" and req.method == "POST":
             self.settings["onboarded"] = True
+            return route.fulfill(json=dict(ok=True))
+        if path == "/api/update/versions" and req.method == "GET":
+            self.version_requests.append(url.query)
+            return route.fulfill(json=dict(self.update_versions))
+        if path == "/api/update" and req.method == "PUT":
+            assert req.headers["x-jarvis"] == "1"
+            body = req.post_data_json
+            self.update_requests.append(body)
+            if "repo" in body:
+                repo = (body["repo"] or "").strip()
+                self.update["repo"] = repo or self.update["default_repo"]
+                self.update["latest"] = None
+                self.update["notes"] = None
+                self.update["available"] = False
+                self.update["error"] = ""
+                self.update_versions["repo"] = self.update["repo"]
+            for key in ("check", "auto", "auto_official", "stats"):
+                if key in body:
+                    self.update[key] = body[key]
+            return route.fulfill(json=dict(self.update, ok=True))
+        if path == "/api/update/check" and req.method == "POST":
+            self.update_requests.append({"check": True})
+            return route.fulfill(json=dict(self.update))
+        if path == "/api/update/install" and req.method == "POST":
+            assert req.headers["x-jarvis"] == "1"
+            body = req.post_data_json if req.post_data else None
+            self.update_installs.append(body)
+            return route.fulfill(json=dict(ok=True))
+        if path == "/api/update/upload" and req.method == "PUT":
             return route.fulfill(json=dict(ok=True))
         if path == "/api/test/net" and req.method == "POST":
             return route.fulfill(json=dict(gemini=dict(ok=True, ms=42)))

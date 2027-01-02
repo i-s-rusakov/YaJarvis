@@ -220,6 +220,7 @@ pub fn router(app: App) -> Router {
         .route("/api/security/prepare-for-sale", post(sale_prep::prepare_for_sale))
         .route("/api/security/rebind-alice", post(sale_prep::rebind_alice))
         .route("/api/update", get(update::get).put(update::put))
+        .route("/api/update/versions", get(update::versions))
         .route("/api/update/check", post(update::check))
         .route("/api/update/install", post(update::install))
         .route("/api/update/upload", put(update::upload).layer(DefaultBodyLimit::max(jarvis_station::MAX_BINARY as usize)))

@@ -13,7 +13,7 @@
   flex-wrap: wrap;
   padding: 16px 18px;
   border-radius: 16px;
-  background: var(--field-bg, rgb(0 0 0 / .22));
+  background: rgb(0 0 0 / .22);
   border: 1px solid var(--soft-line);
 }
 
@@ -383,8 +383,87 @@
   font-weight: 600;
 }
 
+.repoForm {
+  min-width: 0;
+}
+
+.repoRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.repoRow input {
+  flex: 1 1 220px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.repoRow .btn {
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+
+.warning {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--warn) 11%, transparent);
+  color: var(--ink2);
+  line-height: 1.45;
+}
+
+.versionToolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.versionToolbar small {
+  color: var(--fg3);
+  font-size: 12.5px;
+}
+
+.versionMeta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.versionDate {
+  color: var(--fg3);
+  font-size: 12.5px;
+}
+
+.versionActions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.versionActions .btn {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  min-height: 40px;
+  line-height: 1.3;
+}
+
 @media (max-width: 640px) {
   .releaseHead > :global(.btn) {
+    width: 100%;
+  }
+  .repoRow input,
+  .repoRow .btn,
+  .versionActions .btn {
+    flex: 1 1 100%;
     width: 100%;
   }
 }

@@ -114,43 +114,148 @@ async fn fetch_or(url: &str, spare: Option<&str>, timeout: Duration, accept: Opt
     }
 }
 
+/// Клиент с той же сетевой обвязкой, что и `direct`, но с проверкой каждого редиректа.
+/// Начальный URL проверяет вызывающий код; здесь проверяются цели всех прыжков (включая финальный).
+pub fn client_with_redirect_check(
+    allow: impl Fn(&reqwest::Url) -> bool + Send + Sync + 'static,
+) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("слишком много редиректов");
+            }
+            if allow(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("редирект на недоверенный адрес")
+            }
+        }))
+        .user_agent(user_agent())
+        .connect_timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(4)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+async fn read_limited(resp: &mut reqwest::Response, max: usize) -> Result<Option<Vec<u8>>, String> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max as u64)
+    {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| short(&e))? {
+        if out.len().saturating_add(chunk.len()) > max {
+            return Ok(None);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(Some(out))
+}
+
 pub async fn get_json(url: &str) -> Result<Value, String> {
-    let resp = fetch(url, Duration::from_secs(25), Some("application/vnd.github+json"))
+    get_json_limited(url, 4 << 20, Duration::from_secs(25)).await
+}
+
+/// JSON-ответ GitHub с ограничением размера и таймаута; 404 и rate limit — понятными строками.
+/// Использует fetch() (с запасным адресом организации) для совместимости с main.
+pub async fn get_json_limited(url: &str, max: usize, timeout: Duration) -> Result<Value, String> {
+    let mut resp = fetch(url, timeout, Some("application/vnd.github+json"))
         .await
         .map_err(|e| short(&e))?;
     let code = resp.status().as_u16();
-    if code == 403
-        && resp
-            .headers()
-            .get("x-ratelimit-remaining")
-            .and_then(|v| v.to_str().ok())
-            == Some("0")
-    {
-        return Err("GitHub ограничил запросы с этого IP (403 rate limit). Подождите или смените IP/VPN".into());
+    let limited = resp
+        .headers()
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        == Some("0");
+    if code == 429 || (code == 403 && limited) {
+        return Err("GitHub ограничил запросы с этого IP (rate limit). Подождите или смените IP/VPN".into());
+    }
+    if code == 404 {
+        return Err("Не найдено (404)".into());
     }
     if code != 200 {
         return Err(format!("GitHub ответил {code}"));
     }
-    let b = resp.bytes().await.map_err(|e| short(&e))?;
-    if b.len() > 4 << 20 {
+    let Some(b) = read_limited(&mut resp, max).await? else {
         return Err("слишком большой ответ".into());
+    };
+    serde_json::from_slice(&b).map_err(|e| e.to_string())
+}
+
+/// То же для отдельного клиента (например, с проверкой редиректов).
+pub async fn get_json_with(
+    client: &reqwest::Client,
+    url: &str,
+    max: usize,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let mut resp = client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| short(&e))?;
+    let code = resp.status().as_u16();
+    let limited = resp
+        .headers()
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        == Some("0");
+    if code == 429 || (code == 403 && limited) {
+        return Err("GitHub ограничил запросы с этого IP (rate limit). Подождите или смените IP/VPN".into());
     }
+    if code == 404 {
+        return Err("Не найдено (404)".into());
+    }
+    if code != 200 {
+        return Err(format!("GitHub ответил {code}"));
+    }
+    let Some(b) = read_limited(&mut resp, max).await? else {
+        return Err("слишком большой ответ".into());
+    };
     serde_json::from_slice(&b).map_err(|e| e.to_string())
 }
 
 pub async fn download(url: &str, max: usize) -> Result<Vec<u8>, String> {
+    download_with_fetch(url, max).await
+}
+
+/// Скачивание с ограничением размера через fetch() (с запасным адресом организации).
+async fn download_with_fetch(url: &str, max: usize) -> Result<Vec<u8>, String> {
     let mut resp = fetch(url, Duration::from_secs(300), None).await.map_err(|e| short(&e))?;
     let code = resp.status().as_u16();
     if code != 200 {
         return Err(format!("скачивание: ответ {code}"));
     }
-    let mut out = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| short(&e))? {
-        out.extend_from_slice(&chunk);
-        if out.len() > max {
-            return Err(format!("файл больше {} МБ", max >> 20));
-        }
+    let Some(out) = read_limited(&mut resp, max).await? else {
+        return Err(format!("файл больше {} МБ", max >> 20));
+    };
+    Ok(out)
+}
+
+/// Скачивание с ограничением размера (потоково, с проверкой Content-Length до чтения тела).
+pub async fn download_with(
+    client: &reqwest::Client,
+    url: &str,
+    max: usize,
+) -> Result<Vec<u8>, String> {
+    let mut resp = client
+        .get(url)
+        .timeout(Duration::from_secs(300))
+        .send()
+        .await
+        .map_err(|e| short(&e))?;
+    let code = resp.status().as_u16();
+    if code != 200 {
+        return Err(format!("скачивание: ответ {code}"));
     }
+    let Some(out) = read_limited(&mut resp, max).await? else {
+        return Err(format!("файл больше {} МБ", max >> 20));
+    };
     Ok(out)
 }
 
@@ -253,5 +358,84 @@ mod tests {
         assert!(!has_default_route(&format!("{head}wlan0\t0064A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n")));
         assert!(!has_default_route(&format!("{head}wlan0\t00000000\t0164A8C0\t0002\t0\t0\t0\t00000000\t0\t0\t0\n")));
         assert!(has_default_route(&format!("{head}wlan0\t00000000\t0164A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n")));
+    }
+
+    #[tokio::test]
+    async fn get_json_limited_handles_http_statuses_and_size_limit() {
+        use axum::{
+            Router,
+            http::StatusCode,
+            response::IntoResponse,
+            routing::get,
+        };
+        async fn not_found() -> StatusCode {
+            StatusCode::NOT_FOUND
+        }
+        async fn forbidden() -> StatusCode {
+            StatusCode::FORBIDDEN
+        }
+        async fn rate_limited() -> impl IntoResponse {
+            (
+                StatusCode::FORBIDDEN,
+                [("x-ratelimit-remaining", "0")],
+                "{}",
+            )
+        }
+        async fn too_many() -> impl IntoResponse {
+            (StatusCode::TOO_MANY_REQUESTS, "{}")
+        }
+        async fn ok() -> impl IntoResponse {
+            (StatusCode::OK, r#"{"ok":true}"#)
+        }
+        async fn large() -> impl IntoResponse {
+            (StatusCode::OK, "x".repeat(2048))
+        }
+        let app = Router::new()
+            .route("/not-found", get(not_found))
+            .route("/forbidden", get(forbidden))
+            .route("/rate-limited", get(rate_limited))
+            .route("/too-many", get(too_many))
+            .route("/ok", get(ok))
+            .route("/large", get(large));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let json = |path: &str| format!("{base}{path}");
+        assert_eq!(
+            get_json_limited(&json("/ok"), 1024, Duration::from_secs(5))
+                .await
+                .unwrap()["ok"],
+            true
+        );
+        assert_eq!(
+            get_json_limited(&json("/not-found"), 1024, Duration::from_secs(5))
+                .await
+                .unwrap_err(),
+            "Не найдено (404)"
+        );
+        assert_eq!(
+            get_json_limited(&json("/forbidden"), 1024, Duration::from_secs(5))
+                .await
+                .unwrap_err(),
+            "GitHub ответил 403"
+        );
+        let rate = get_json_limited(&json("/rate-limited"), 1024, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(rate.contains("rate limit"), "{rate}");
+        let many = get_json_limited(&json("/too-many"), 1024, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(many.contains("rate limit"), "{many}");
+        assert_eq!(
+            get_json_limited(&json("/large"), 1024, Duration::from_secs(5))
+                .await
+                .unwrap_err(),
+            "слишком большой ответ"
+        );
+        server.abort();
     }
 }
