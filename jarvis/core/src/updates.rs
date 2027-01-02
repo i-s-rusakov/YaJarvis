@@ -1582,6 +1582,7 @@ mod tests {
         assert_eq!(cut_single, "Длинная строка…");
     }
 
+    #[test]
     fn only_trusted_https_release_asset_urls_are_allowed() {
         assert!(asset_url_allowed(
             "https://github.com/newfpv/YaJarvis/releases/download/v0.12.0/rust-builds.json",
