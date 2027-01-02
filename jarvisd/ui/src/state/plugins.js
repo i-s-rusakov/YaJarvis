@@ -153,18 +153,55 @@ function communityCatalog() {
   }
   return community;
 }
-export function plItems() {
-  const inst = PL.data?.installed || [];
-  const out = [...plOfficialItems(), ...communityCatalog().values()].map((c) => {
-    const p = inst.find((p) => (c.official ? p.official && p.id === c.id : !p.official && sameRepo(p.source, c.repo)));
-    return { ...c, id: p?.id || c.id, name: p?.name || c.name, description: p ? plDescription(p, c) : c.description, inst: p };
+// plMergeItems собирает строки каталога и установленных плагинов.
+// Сообщество сначала сопоставляется по репозиторию (источнику обновлений),
+// затем оставшиеся записи — по id с плагинами из файла (source: "file"):
+// они показываются одной строкой, но версия остаётся установленной, чтобы
+// не предлагать обновление из чужого репозитория.
+export function plMergeItems(installed = [], officialItems = [], communityItems = []) {
+  const inst = installed || [];
+  const matched = new Set();
+  const out = [];
+  const row = (c, p) => {
+    const item = { ...c, id: p?.id || c.id, name: p?.name || c.name, description: p ? plDescription(p, c) : c.description, inst: p };
+    return item;
+  };
+  for (const c of officialItems || []) {
+    const p = inst.find((p) => p.official && p.id === c.id && !matched.has(p));
+    if (p) matched.add(p);
+    out.push(row(c, p));
+  }
+  const community = (communityItems || []).map((c) => {
+    const p = inst.find((p) => !p.official && sameRepo(p.source, c.repo) && !matched.has(p));
+    if (p) matched.add(p);
+    return { c, p, matchedById: false };
   });
+  for (const entry of community) {
+    if (entry.p) continue;
+    const p = inst.find((p) => !p.official && p.id === entry.c.id && !matched.has(p));
+    if (!p) continue;
+    matched.add(p);
+    entry.p = p;
+    entry.matchedById = true;
+  }
+  for (const { c, p, matchedById } of community) {
+    const item = row(c, p);
+    if (matchedById && p) {
+      item.version = p.version;
+      item.matchedById = true;
+    }
+    out.push(item);
+  }
   for (const p of inst) {
-    if (out.some((x) => x.inst === p)) continue;
+    if (matched.has(p)) continue;
     out.push({ id: p.id, repo: p.source, name: p.name, description: plDescription(p), category: p.category, icon: p.icon, kind: p.kind,
       version: p.version, author: p.author, official: p.official, url: p.homepage, inst: p });
   }
   return out;
+}
+
+export function plItems() {
+  return plMergeItems(PL.data?.installed || [], plOfficialItems(), [...communityCatalog().values()]);
 }
 
 // plState — коротко для плитки: что с плагином сейчас.
